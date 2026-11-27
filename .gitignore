@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 .pytest*/
 .pytest_*
+.puppy-board/
 .ruff_cache/
 dist/
 build/
