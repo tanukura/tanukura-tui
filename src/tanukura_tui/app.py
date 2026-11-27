@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable, Collection, Sequence
@@ -781,6 +782,10 @@ class TuiApp:
         else:
             _loop()
         return self.state
+
+    async def run_async(self, *, use_terminal_session: bool | None = None) -> dict[str, Any]:
+        """Run the TUI safely inside an active `asyncio` loop (e.g. `pydantic-ai-pax` / Code Puppy v1.0)."""
+        return await asyncio.to_thread(self.run, use_terminal_session=use_terminal_session)
 
 
 BentoApp = TuiApp

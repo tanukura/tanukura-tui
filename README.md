@@ -111,6 +111,18 @@ if __name__ == "__main__":
 
 ---
 
+## Optional `pydantic-ai-pax` &amp; Code Puppy v1.0 Integration
+
+`tanukura-tui` remains **0-dependency** at runtime (`dependencies = []`), while shipping a built-in [`tanukura_tui.pax`](src/tanukura_tui/pax.py) adapter for **`pydantic-ai-pax`** and **Code Puppy v1.0+**:
+
+- **Bi-Directional Theme Bridge:**
+  - `apply_theme_to_pax("urushi-vermilion")` paints `pydantic_ai_pax.ui.rendering.theme` (`SHADES`, `ROLES`, `_SLOTS`, `_BASIC`) with any Tanukura craft palette.
+  - `sync_theme_from_pax()` reads the active Pax / Code Puppy `/theme` palette and activates a matching `BentoTheme` inside `tanukura-tui`.
+- **Native Pax Plugin &amp; `/plugins` Settings Menu:** Register `PAX_PLUGIN_DECLARATION` (`{"id": "tanukura_tui", "factory": "tanukura_tui.pax:TanukuraTuiPlugin"}`) to expose Look Modes (`bento`, `urushi`, `wagara`, `shoji`), Craft Themes, Wagara patterns, and Shippō rain intensity right inside Pax's `SettingsMenu`.
+- **Async Harness Support:** Call `await app.run_async()` to launch any `TuiApp` cleanly from inside an active `asyncio` event loop.
+
+---
+
 ## License
 
 MIT License ([LICENSE](LICENSE)).
