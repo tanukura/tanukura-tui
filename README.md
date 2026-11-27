@@ -1,14 +1,42 @@
-<p align="left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tanukura-wordmark-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/tanukura-wordmark-light.svg" />
-    <img src="docs/assets/tanukura-wordmark-dark.svg" alt="Tanukura" width="312" />
-  </picture>
+<div align="center">
+
+<a href="https://github.com/tanukura">
+  <img src="docs/assets/tanukura-bento-shield.svg" alt="Tanukura Bento Suite" width="328" />
+</a>
+
+<br />
+
+# Tanukura TUI
+
+**Zero-Dependency Pure-ANSI / VT100 Python TUI Framework with Architectural Look Modes, Declarative Workflows &amp; Procedural Wagara Braille Shaders**
+
+<p>
+  <a href="https://github.com/tanukura"><img src="https://img.shields.io/badge/Tanukura-TUI_v0.1.0-BA2F1D?style=flat" alt="Tanukura TUI v0.1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0EA5E9?style=flat" alt="License MIT" /></a>
+  <img src="https://img.shields.io/badge/Dependencies-Zero_(Stdlib)-10B981?style=flat" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/Look_Modes-Bento_%C2%B7_Urushi_%C2%B7_Wagara_%C2%B7_Sh%C5%8Dji-7C3AED?style=flat" alt="Look Modes" />
 </p>
 
-# Tanukura TUI (`tanukura-tui`)
+<p>
+  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=flat&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/Engine-Pure_ANSI_%2F_VT100-009688?style=flat" alt="Pure ANSI / VT100" />
+  <img src="https://img.shields.io/badge/Platform-Windows_%C2%B7_macOS_%C2%B7_Linux-F59E0B?style=flat" alt="Cross-Platform" />
+  <img src="https://img.shields.io/badge/Canvas-Wagara_Braille_Shaders-D94832?style=flat" alt="Wagara Braille Shaders" />
+  <img src="https://img.shields.io/badge/Visibility-Open_Source-52525B?style=flat" alt="Open Source" />
+</p>
 
-**Zero-Dependency Pure-ANSI / VT100 Python TUI Framework with Architectural Look Modes (`Bento`, `Urushi`, `Wagara`, `Shōji`), Declarative Workflows, Independent Split-Pane Scrolling & Procedural Braille Shaders**
+<p>
+  <em>
+    The standalone terminal UI framework powering <a href="https://github.com/tanukura"><strong>Tanukura Bento</strong></a>
+    and any Python CLI or agentic control plane that wants crisp, zero-dependency split-pane workflows.
+  </em>
+</p>
+
+</div>
+
+---
+
+## Overview
 
 - **0 Runtime Dependencies** — 100% Python standard library (`>= 3.11`), works identically on Windows (`VT Input` + `msvcrt`), macOS, and Linux (`termios` + `select`), standalone or embedded inside existing `asyncio` agent harnesses.
 - **4 Orthogonal Customization Axes:**
