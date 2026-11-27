@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tanukura-tui"
+version = "0.1.0"
+description = "Zero-dependency pure-ANSI/VT100 Python TUI framework with Bento, Urushi, Wagara & Shoji look modes, declarative workflows, independent split-pane scrolling, and procedural Braille canvas shaders."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Tanukura" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+tanukura-tui = "tanukura_tui.demo:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tanukura_tui"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--basetemp=.pytest_tmp"

@@ -1,0 +1,1900 @@
+"""Canonical Tanukura · Bento TUI visual standard: dynamic themes, Wagara canvas, structural rules & WCWidth boxes."""
+
+from __future__ import annotations
+
+import math
+import random
+import re
+import textwrap
+import time
+import unicodedata
+from collections.abc import Callable, Collection, Sequence
+from typing import Any
+
+from tanukura_tui.styles import (
+    DEFAULT_LOOK_STYLE_ID,
+    LOOK_STYLE_ORDER,
+    LOOK_STYLES,
+    LookStyleSpec,
+)
+from tanukura_tui.themes import (
+    BUILTIN_THEMES,
+    DEFAULT_BACKGROUND_ID,
+    DEFAULT_THEME_ID,
+    WAGARA_BACKGROUNDS,
+    BentoTheme,
+    WagaraBackgroundSpec,
+    asanoha_cell_facet_meta,
+    kikko_cell_hex_meta,
+    seigaiha_cell_horizon_meta,
+    wagara_glyph_for_style,
+    wcag_contrast_on_black,
+)
+from tanukura_tui.version import TANUKURA_TUI_FOOTER_LABEL
+
+# ---------------------------------------------------------------------------
+# Default Brand Constants (preserved for backwards-compatibility & default theme)
+# ---------------------------------------------------------------------------
+
+TANUKURA_RED = "#E03E26"             # Default Hanko seal vermilion (`urushi-vermilion`)
+TANUKURA_CREAM = "#F4E3C1"           # Default warm torinoko washi cream
+STATUS_GREEN = "#34D399"             # Emerald 400 — ON & healthy
+STATUS_YELLOW = "#FBBF24"            # Amber 400 — ON with sync/config warnings
+STATUS_RED = "#EF4444"               # Red 500 — ON & broken / failing
+STATUS_GREY = "#71717A"              # Zinc 500 — OFF / standby
+SLOT_DISABLED = "#3A3A42"            # Dark zinc — unselected container outline & unavailable footer slot
+SLOT_SEPARATOR = "#3F3F46"           # Fixed separator dot between footer slots
+
+ICON_BLUE = "#60A5FA"                # Default action blue
+ICON_ORANGE = "#FB923C"              # Default persimmon preset accent
+ICON_PURPLE = "#A78BFA"              # Violet 400 — secondary accent
+ICON_CYAN = "#22D3EE"                # Default focus cyan
+BORDER_ZINC = "#52525B"              # Card border neutral zinc
+TEXT_SECONDARY = "#A1A1AA"           # Secondary label copy
+KEYCAP_COLOR = "#F4E3C1"             # Default keycap cream
+
+CANVAS_CIRCLE_GREY = "#23232A"       # Default open-space Wagara shade
+CANVAS_CIRCLE_MID = "#19191F"        # Default 2-cell transition shade
+CANVAS_CIRCLE_NEAR_BLACK = "#111115" # Default 1-char near-black halo
+
+LEFT_BENTO_MARGIN = 4                # Default symmetric left/right column margin around Bentos
+CONTAINER_INNER_CELLS = 24           # Exact width of "Cartridge · Mesh Marshal" (24 cells)
+MARQUEE_GAP = "   "                  # Seamless 3-space separator for continuous wraparound scroll
+MARQUEE_STEP_SEC = 0.18              # Smooth 180ms per-character continuous ticker cadence
+
+# Active runtime appearance state (defaults to `bento` + `urushi-vermilion` + `seigaiha`)
+_ACTIVE_LOOK_ID: str = DEFAULT_LOOK_STYLE_ID
+_ACTIVE_THEME: BentoTheme = BUILTIN_THEMES[DEFAULT_THEME_ID]
+_ACTIVE_BACKGROUND_ID: str = DEFAULT_BACKGROUND_ID
+_FOOTER_VERSION_TEXT: str = TANUKURA_TUI_FOOTER_LABEL
+
+
+def compute_pane_gutter(usable_cols: int) -> int:
+    """Return symmetric horizontal column margin used on left edge, before `│`, and after `│`."""
+    if usable_cols >= 145:
+        return 5
+    if usable_cols >= 105:
+        return 4
+    if usable_cols >= 80:
+        return 3
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Seigaiha Single-Horizon Ocean Wave & Selection Red-Pulse Animator
+# ---------------------------------------------------------------------------
+
+# 4-ring Ocean Blue palette (inner ring 0 -> outer crest ring 3)
+_OCEAN_WAVE_BLUE_RINGS: tuple[tuple[int, int, int], ...] = (
+    (29, 78, 216),    # Ring 0 (inner): Deep Ai-Umi Indigo (#1D4ED8)
+    (37, 99, 235),    # Ring 1: Pacific Royal Blue (#2563EB)
+    (14, 165, 233),   # Ring 2: Cerulean Swell (#0EA5E9)
+    (56, 189, 248),   # Ring 3 (outer arch): Sky Foam Crest (#38BDF8)
+)
+
+# 4-ring Selection Pulse Vermilion Red palette (inner ring 0 -> outer crest ring 3)
+_SELECTION_RED_RINGS: tuple[tuple[int, int, int], ...] = (
+    (153, 27, 27),    # Ring 0 (inner): Deep Urushi Crimson (#991B1B)
+    (220, 38, 38),    # Ring 1: Hanko Vermilion (#DC2626)
+    (239, 68, 68),    # Ring 2: Bright Shu-Aka Red (#EF4444)
+    (248, 113, 113),  # Ring 3 (outer arch): Warm Coral Crest (#F87171)
+)
+
+
+# Prismatic Diamond Dispersion palette for Asanoha (looking through a cut diamond!)
+_DIAMOND_PRISM_SPECTRUM: tuple[tuple[int, int, int], ...] = (
+    (241, 245, 249),  # Brilliant Diamond White Flash (#F1F5F9)
+    (125, 211, 252),  # Ice Sapphire Dispersion (#7DD3FC)
+    (45, 212, 191),   # Aquamarine Caustic (#2DD4BF)
+    (253, 224, 71),   # Champagne Canary Fire (#FDE047)
+    (196, 181, 253),  # Violet Prism Edge (#C4B5FD)
+    (249, 168, 212),  # Rose Quartz Spark (#F9A8D4)
+)
+
+# Zen Pond Raindrop Ripple & Wave-Interference palettes for Shippō
+DEFAULT_RAIN_INTENSITY = "sprinkles"
+RAIN_INTENSITY_ORDER: tuple[str, ...] = ("mist", "sprinkles", "shower", "storm", "downpour")
+
+SHIPPO_RAIN_LEVELS: dict[str, dict[str, Any]] = {
+    "mist": {
+        "id": "mist",
+        "kanji": "霧雨",
+        "label": "Fine Mist",
+        "spawn_per_sec": 0.9,
+        "initial_drops": 2,
+        "max_drops": 5,
+        "heat": 0.0,
+    },
+    "sprinkles": {
+        "id": "sprinkles",
+        "kanji": "小雨",
+        "label": "Light Sprinkles",
+        "spawn_per_sec": 2.3,
+        "initial_drops": 5,
+        "max_drops": 10,
+        "heat": 0.0,
+    },
+    "shower": {
+        "id": "shower",
+        "kanji": "時雨",
+        "label": "Steady Shower",
+        "spawn_per_sec": 5.2,
+        "initial_drops": 9,
+        "max_drops": 17,
+        "heat": 0.16,
+    },
+    "storm": {
+        "id": "storm",
+        "kanji": "夕立",
+        "label": "Heavy Storm",
+        "spawn_per_sec": 10.0,
+        "initial_drops": 15,
+        "max_drops": 26,
+        "heat": 0.55,
+    },
+    "downpour": {
+        "id": "downpour",
+        "kanji": "豪雨",
+        "label": "Downpour",
+        "spawn_per_sec": 18.5,
+        "initial_drops": 24,
+        "max_drops": 38,
+        "heat": 1.0,
+    },
+}
+
+_SHIPPO_RAINDROP_RINGS: tuple[tuple[int, int, int], ...] = (
+    (224, 242, 254),  # Calm droplet splash glint (#E0F2FE)
+    (56, 189, 248),   # Primary ripple crest (#38BDF8)
+    (45, 212, 191),   # Secondary jade harmonic (#2DD4BF)
+    (37, 99, 235),    # Deep pond trough edge (#2563EB)
+    (186, 230, 253),  # Constructive wave-collision foam (#BAE6FD)
+)
+_DOWNPOUR_DROP_CORE = (254, 202, 202)  # White-hot crimson droplet core (#FECACA)
+_DOWNPOUR_DROP_RED = (239, 68, 68)     # Intense downpour droplet red (#EF4444)
+_DOWNPOUR_WAVE_RED = (224, 62, 38)     # Intense downpour colliding crest (#E03E26)
+
+# Kintsugi Molten Gold palette for Kikkō hexagonal armor
+_KIKKO_KINTSUGI_GOLD: tuple[tuple[int, int, int], tuple[int, int, int]] = (
+    (253, 224, 71),   # Inner hex core: Bright Kintsugi Gold (#FDE047)
+    (245, 158, 11),   # Outer hex plate: Warm Urushi Amber (#F59E0B)
+)
+
+# Hotaru Firefly & Moonlight Bamboo palette for Kagome
+_KAGOME_FIREFLY_GLOW: tuple[tuple[int, int, int], tuple[int, int, int]] = (
+    (163, 230, 53),   # Firefly bamboo glow (#A3E635)
+    (103, 232, 249),  # Moonlight star vertex (#67E8F9)
+)
+
+
+def _hex_to_rgb_tuple(hex_color: str) -> tuple[int, int, int]:
+    clean = hex_color.lstrip("#")
+    if len(clean) != 6:
+        return 35, 35, 42
+    return int(clean[0:2], 16), int(clean[2:4], 16), int(clean[4:6], 16)
+
+
+def _lerp_rgb(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    clamped = 0.0 if t <= 0.0 else (1.0 if t >= 1.0 else t)
+    return (
+        int(round(a[0] + (b[0] - a[0]) * clamped)),
+        int(round(a[1] + (b[1] - a[1]) * clamped)),
+        int(round(a[2] + (b[2] - a[2]) * clamped)),
+    )
+
+
+class SeigaihaWaveAnimator:
+    """Animates ONE single horizontal row of 4-ring Seigaiha arches left-to-right across the horizon.
+
+    Physics:
+    - Fades in smoothly from base Wagara grey into the 4-ring Ocean Blue palette on the leading front.
+    - Fills an entire 24-col 4-ring arch (`WAVE_FULL_ARCH_COLS = 22.0`), then fades out in the back
+      of that arch back to the original Wagara color while simultaneously filling the next arch!
+    - Strictly colors ONLY ONE horizon `k` at a time — never two horizontal rows at once.
+    - Once the entire horizon finishes fading out on the right edge, pauses randomly for **1.0 to 10.0s**
+      (hard-coded `(1.0, 10.0)`) before starting on a new horizon!
+    - Pressing `Enter` or `Space` while the animation is active triggers a ~1-second pulse that quickly
+      fades the active wave to Vermilion Red and fades smoothly back into Ocean Blue.
+    """
+
+    PAUSE_MIN_SEC: float = 1.0
+    PAUSE_MAX_SEC: float = 10.0
+    SPEED_COLS_PER_SEC: float = 36.0
+    RAMP_IN_COLS: float = 8.0
+    FULL_ARCH_COLS: float = 22.0
+    RAMP_OUT_COLS: float = 18.0
+    TOTAL_SPAN_COLS: float = RAMP_IN_COLS + FULL_ARCH_COLS + RAMP_OUT_COLS
+
+    PULSE_RAMP_UP_SEC: float = 0.16
+    PULSE_HOLD_END_SEC: float = 0.46
+    PULSE_TOTAL_SEC: float = 1.05
+
+    def __init__(self, *, seed: int | None = None) -> None:
+        self.enabled: bool = True
+        self._rng = random.Random(seed)
+        self._style_id: str = DEFAULT_BACKGROUND_ID
+        self._active_horizon: int | None = None
+        self._prev_horizon: int | None = None
+        self._front_x: float = 0.0
+        self._last_ts: float | None = None
+        self._pause_until_ts: float | None = None
+        self._pulse_start_ts: float | None = None
+        # Asanoha vertical diamond column cascade state
+        self._asanoha_col_band: int = 2
+        self._asanoha_front_y: float = 0.0
+        self._asanoha_hue_seed: int = 0
+        # Shippō continuous multi-raindrop wave-superposition state
+        self.rain_intensity: str = DEFAULT_RAIN_INTENSITY
+        # Each drop: `[cx, cy, age_sec, lifetime_sec, speed_cols_s, amp, red_jitter]`
+        self._shippo_drops: list[list[float]] = []
+        self._shippo_spawn_acc: float = 0.0
+        self._shippo_field_w: int = 0
+        self._shippo_field_h: int = 0
+        self._shippo_wave_sum: list[float] = []
+        self._shippo_collision: list[float] = []
+        self._shippo_splash: list[float] = []
+        # Kikkō continuous 1..4 concurrent kintsugi hex trails `[chain_map, pos, speed, chain_len]`
+        self._kikko_streams: list[list[Any]] = []
+        self._kikko_target_count: int = 2
+        # Kagome continuous 1..4 concurrent bamboo firefly beams `[x0_top, dir_sign, front_y, speed]`
+        self._kagome_beams: list[list[float]] = []
+        self._kagome_target_count: int = 2
+
+    def reset(self, *, seed: int | None = None) -> None:
+        if seed is not None:
+            self._rng = random.Random(seed)
+        self._active_horizon = None
+        self._prev_horizon = None
+        self._front_x = 0.0
+        self._last_ts = None
+        self._pause_until_ts = None
+        self._pulse_start_ts = None
+        self._shippo_drops = []
+        self._shippo_spawn_acc = 0.0
+        self._shippo_field_w = 0
+        self._shippo_field_h = 0
+        self._shippo_wave_sum = []
+        self._shippo_collision = []
+        self._shippo_splash = []
+        self._kikko_streams = []
+        self._kagome_beams = []
+
+    @property
+    def active_horizon(self) -> int | None:
+        return self._active_horizon
+
+    @property
+    def is_paused(self) -> bool:
+        return self._pause_until_ts is not None
+
+    @property
+    def pause_until_ts(self) -> float | None:
+        return self._pause_until_ts
+
+    @property
+    def front_x(self) -> float:
+        return self._front_x
+
+    def trigger_selection_pulse(self, now: float | None = None) -> None:
+        """Trigger quick ~1s Red wave flash on `Enter` / `Space` selection when animation is active."""
+        if not self.enabled or _ACTIVE_BACKGROUND_ID == "muji":
+            return
+        ts = time.monotonic() if now is None else now
+        self._pulse_start_ts = ts
+
+    def red_pulse_mix(self, now: float) -> float:
+        """Return `0.0..1.0` red blend factor (`0 -> 1` in 0.16s, holds to 0.46s, `1 -> 0` by 1.05s)."""
+        if self._pulse_start_ts is None:
+            return 0.0
+        dt = now - self._pulse_start_ts
+        if dt < 0.0:
+            return 0.0
+        if dt >= self.PULSE_TOTAL_SEC:
+            self._pulse_start_ts = None
+            return 0.0
+        if dt < self.PULSE_RAMP_UP_SEC:
+            u = dt / self.PULSE_RAMP_UP_SEC
+            return 0.5 - 0.5 * math.cos(math.pi * u)
+        if dt <= self.PULSE_HOLD_END_SEC:
+            return 1.0
+        u_down = (dt - self.PULSE_HOLD_END_SEC) / (self.PULSE_TOTAL_SEC - self.PULSE_HOLD_END_SEC)
+        return 0.5 + 0.5 * math.cos(math.pi * u_down)
+
+    def _pick_horizon(self, body_height: int) -> int:
+        max_k = max(1, body_height // 3)
+        candidates = list(range(1, max_k)) if max_k >= 3 else list(range(0, max_k + 1))
+        if len(candidates) > 1 and self._prev_horizon in candidates:
+            candidates = [k for k in candidates if k != self._prev_horizon]
+        return self._rng.choice(candidates)
+
+    def _spawn_shippo_drop(self, width: int, height: int, *, initial_age: float = 0.0) -> list[float]:
+        """Create one random raindrop `[cx, cy, age, lifetime, speed, amp, red_jitter]`."""
+        cx = self._rng.uniform(3.0, max(4.0, float(width - 4)))
+        cy = self._rng.uniform(1.5, max(2.5, float(height - 2)))
+        lifetime = self._rng.uniform(1.85, 2.85)
+        speed = self._rng.uniform(11.5, 15.0)
+        amp = self._rng.uniform(0.78, 1.08)
+        red_jitter = self._rng.uniform(0.0, 1.0)
+        return [cx, cy, initial_age, lifetime, speed, amp, red_jitter]
+
+    def _rebuild_shippo_wave_field(self, width: int, height: int) -> None:
+        """Compute 2D capillary water-wave superposition & constructive/destructive interference across all drops."""
+        n = width * height
+        wave_sum = [0.0] * n
+        pos_sum = [0.0] * n
+        pos_max = [0.0] * n
+        splash = [0.0] * n
+
+        packet_len = 10.5
+        lead_pad = 1.3
+
+        for cx, cy, age, lifetime, speed, amp, _rj in self._shippo_drops:
+            r_front = age * speed
+            # Droplet center impact splash (`age < 0.30s`)
+            if age < 0.30:
+                sp_fade = 1.0 - (age / 0.30)
+                sx0 = max(0, int(cx - 3.0))
+                sx1 = min(width - 1, int(cx + 3.0))
+                sy0 = max(0, int(cy - 1.6))
+                sy1 = min(height - 1, int(cy + 1.6))
+                for ry in range(sy0, sy1 + 1):
+                    dy2 = (float(ry) - cy) * 2.0
+                    row_off = ry * width
+                    for rx in range(sx0, sx1 + 1):
+                        d = math.hypot(float(rx) - cx, dy2)
+                        if d <= 2.6:
+                            sv = sp_fade * (1.0 - d / 2.6)
+                            if sv > splash[row_off + rx]:
+                                splash[row_off + rx] = sv
+
+            r_outer = r_front + lead_pad
+            r_inner = max(0.0, r_front - packet_len)
+            r_outer_sq = r_outer * r_outer
+            r_inner_sq = r_inner * r_inner
+
+            x0 = max(0, int(cx - r_outer - 1))
+            x1 = min(width - 1, int(cx + r_outer + 1))
+            y0 = max(0, int(cy - r_outer * 0.5 - 1))
+            y1 = min(height - 1, int(cy + r_outer * 0.5 + 1))
+
+            age_decay = max(0.0, 1.0 - 0.75 * (age / lifetime))
+            if age_decay <= 0.02:
+                continue
+
+            for ry in range(y0, y1 + 1):
+                dy_scaled = (float(ry) - cy) * 2.0
+                dy_sq = dy_scaled * dy_scaled
+                if dy_sq > r_outer_sq:
+                    continue
+                row_off = ry * width
+                for rx in range(x0, x1 + 1):
+                    dx = float(rx) - cx
+                    d_sq = dx * dx + dy_sq
+                    if d_sq > r_outer_sq or d_sq < r_inner_sq:
+                        continue
+                    d = math.sqrt(d_sq)
+                    lag = r_front - d  # in `[-lead_pad .. +packet_len]`
+                    # Smooth packet window * 2.2-cycle capillary ripple (`cos` creates crests + canceling troughs!)
+                    env = math.sin(math.pi * (lag + lead_pad) / (packet_len + lead_pad))
+                    radial_atten = 1.0 / math.sqrt(1.0 + 0.05 * d)
+                    w_val = amp * age_decay * radial_atten * env * math.cos(lag * 1.18)
+
+                    idx = row_off + rx
+                    wave_sum[idx] += w_val
+                    if w_val > 0.0:
+                        pos_sum[idx] += w_val
+                        if w_val > pos_max[idx]:
+                            pos_max[idx] = w_val
+
+        collision = [max(0.0, pos_sum[i] - pos_max[i]) for i in range(n)]
+        self._shippo_field_w = width
+        self._shippo_field_h = height
+        self._shippo_wave_sum = wave_sum
+        self._shippo_collision = collision
+        self._shippo_splash = splash
+
+    def _spawn_kikko_stream(self, width: int, height: int, *, initial_pos: float = 0.25) -> list[Any]:
+        """Build one connected 6..9 hexagon Kintsugi seam path on a fresh part of the page."""
+        max_hc = max(2, (width // 12) - 1)
+        max_hr = max(2, (height // 5) - 1)
+        used_starts = {next(iter(s[0].keys())) for s in self._kikko_streams if s[0]}
+        hc = self._rng.randint(0, max_hc)
+        hr = self._rng.randint(0, max_hr)
+        for _ in range(8):
+            cand = (self._rng.randint(0, max_hc), self._rng.randint(0, max_hr))
+            if all(abs(cand[0] - u[0]) + abs(cand[1] - u[1]) >= 3 for u in used_starts):
+                hc, hr = cand
+                break
+
+        chain_len = self._rng.randint(6, 9)
+        chain_map: dict[tuple[int, int], int] = {(hc, hr): 0}
+        for step_i in range(1, chain_len):
+            nbrs = [
+                (hc + 1, hr),
+                (hc - 1, hr),
+                (hc, hr + 1),
+                (hc + (1 if hr % 2 else -1), hr + 1),
+                (hc, hr - 1),
+            ]
+            valid = [n for n in nbrs if n not in chain_map and 0 <= n[0] <= max_hc and 0 <= n[1] <= max_hr]
+            nxt = self._rng.choice(valid) if valid else (min(max_hc, max(0, hc + 1)), hr)
+            chain_map[nxt] = step_i
+            hc, hr = nxt
+        speed = self._rng.uniform(2.6, 4.1)
+        return [chain_map, initial_pos, speed, chain_len]
+
+    def _spawn_kagome_beam(self, width: int, height: int, *, initial_y: float = 0.5) -> list[float]:
+        """Create one diagonal ±60° woven-bamboo firefly beam on a fresh slat of the page."""
+        del height
+        dir_sign = float(self._rng.choice((-1, 1)))
+        existing_x0 = [b[0] for b in self._kagome_beams]
+        start_x = round(self._rng.uniform(6.0, max(12.0, float(width - 6))) / 6.0) * 6.0
+        for _ in range(8):
+            cand_x = round(self._rng.uniform(6.0, max(12.0, float(width - 6))) / 6.0) * 6.0
+            if all(abs(cand_x - ex) >= 18.0 for ex in existing_x0):
+                start_x = cand_x
+                break
+        speed = self._rng.uniform(13.0, 19.5)
+        return [start_x, dir_sign, initial_y, speed]
+
+    def _start_style_cycle(self, style_id: str, width: int, height: int) -> None:
+        """Initialize animation state (continuous 1..4 multi-stream loops for `shippo`, `kikko`, `kagome`)."""
+        self._style_id = style_id
+        self._pause_until_ts = None
+        if style_id == "seigaiha":
+            self._active_horizon = self._pick_horizon(height)
+            self._front_x = 14.0 if self._prev_horizon is None else 4.0
+        elif style_id == "asanoha":
+            max_band = max(1, width // 12)
+            bands = list(range(1, max_band)) if max_band >= 3 else [0]
+            self._asanoha_col_band = self._rng.choice(bands)
+            self._asanoha_front_y = 2.0
+            self._asanoha_hue_seed = self._rng.randint(0, 99)
+        elif style_id == "shippo":
+            lvl = SHIPPO_RAIN_LEVELS.get(self.rain_intensity, SHIPPO_RAIN_LEVELS[DEFAULT_RAIN_INTENSITY])
+            self._shippo_drops = [
+                self._spawn_shippo_drop(width, height, initial_age=self._rng.uniform(0.04, 1.55))
+                for _ in range(max(1, int(lvl["initial_drops"])))
+            ]
+            self._shippo_spawn_acc = 0.0
+            self._rebuild_shippo_wave_field(width, height)
+        elif style_id == "kikko":
+            self._kikko_target_count = self._rng.randint(1, 4)
+            self._kikko_streams = []
+            for i in range(self._kikko_target_count):
+                self._kikko_streams.append(
+                    self._spawn_kikko_stream(width, height, initial_pos=0.3 + i * 1.4)
+                )
+        elif style_id == "kagome":
+            self._kagome_target_count = self._rng.randint(1, 4)
+            self._kagome_beams = []
+            for i in range(self._kagome_target_count):
+                self._kagome_beams.append(
+                    self._spawn_kagome_beam(width, height, initial_y=1.0 + i * (max(4.0, height * 0.22)))
+                )
+
+    def advance(self, now: float, width: int, height: int, *, style_id: str | None = None) -> None:
+        """Advance active Wagara animation or inter-cycle 1–10s pause to monotonic timestamp `now`."""
+        active_style = style_id or _ACTIVE_BACKGROUND_ID
+        if not self.enabled or active_style == "muji" or height <= 0 or width <= 0:
+            return
+
+        if self._style_id != active_style:
+            self.reset()
+            self._style_id = active_style
+
+        if self._last_ts is None:
+            self._last_ts = now
+            self._start_style_cycle(active_style, width, height)
+            return
+
+        raw_dt = max(0.0, now - self._last_ts)
+        self._last_ts = now
+
+        if self._pause_until_ts is not None:
+            if now >= self._pause_until_ts:
+                self._start_style_cycle(active_style, width, height)
+            return
+
+        step_dt = min(0.5, raw_dt)
+
+        if active_style == "seigaiha":
+            self._front_x += self.SPEED_COLS_PER_SEC * step_dt
+            if self._front_x - self.TOTAL_SPAN_COLS >= float(width):
+                self._prev_horizon = self._active_horizon
+                self._active_horizon = None
+                self._pause_until_ts = now + self._rng.uniform(self.PAUSE_MIN_SEC, self.PAUSE_MAX_SEC)
+        elif active_style == "asanoha":
+            # Vertical diamond cascade: ~14 rows/sec, trailing 16 rows behind
+            self._asanoha_front_y += 14.0 * step_dt
+            if self._asanoha_front_y - 18.0 >= float(height):
+                self._pause_until_ts = now + self._rng.uniform(1.0, 7.0)
+        elif active_style == "shippo":
+            # Continuous loop — Shippō raindrops NEVER pause!
+            self._pause_until_ts = None
+            lvl = SHIPPO_RAIN_LEVELS.get(self.rain_intensity, SHIPPO_RAIN_LEVELS[DEFAULT_RAIN_INTENSITY])
+            max_drops = int(lvl["max_drops"])
+            rate = float(lvl["spawn_per_sec"])
+
+            surviving: list[list[float]] = []
+            for d_item in self._shippo_drops:
+                d_item[2] += step_dt
+                if d_item[2] < d_item[3]:
+                    surviving.append(d_item)
+            self._shippo_drops = surviving
+
+            self._shippo_spawn_acc += rate * step_dt * self._rng.uniform(0.7, 1.35)
+            while self._shippo_spawn_acc >= 1.0 and len(self._shippo_drops) < max_drops:
+                self._shippo_spawn_acc -= 1.0
+                self._shippo_drops.append(
+                    self._spawn_shippo_drop(width, height, initial_age=self._rng.uniform(0.0, 0.06))
+                )
+            if not self._shippo_drops:
+                self._shippo_drops.append(self._spawn_shippo_drop(width, height, initial_age=0.04))
+            self._rebuild_shippo_wave_field(width, height)
+        elif active_style == "kikko":
+            # Continuous loop — NEVER pauses; maintains 1..4 concurrent Kintsugi hex trails across the page!
+            self._pause_until_ts = None
+            alive_k: list[list[Any]] = []
+            for st_k in self._kikko_streams:
+                st_k[1] += float(st_k[2]) * step_dt
+                if st_k[1] - 3.4 < float(st_k[3]):
+                    alive_k.append(st_k)
+            if len(alive_k) < len(self._kikko_streams):
+                self._kikko_target_count = self._rng.randint(1, 4)
+            self._kikko_streams = alive_k
+            while len(self._kikko_streams) < self._kikko_target_count:
+                self._kikko_streams.append(self._spawn_kikko_stream(width, height, initial_pos=0.15))
+        elif active_style == "kagome":
+            # Continuous loop — NEVER pauses; maintains 1..4 concurrent firefly bamboo beams across the page!
+            self._pause_until_ts = None
+            alive_b: list[list[float]] = []
+            for bm in self._kagome_beams:
+                bm[2] += bm[3] * step_dt
+                if bm[2] - 14.0 < float(height):
+                    alive_b.append(bm)
+            if len(alive_b) < len(self._kagome_beams):
+                self._kagome_target_count = self._rng.randint(1, 4)
+            self._kagome_beams = alive_b
+            while len(self._kagome_beams) < self._kagome_target_count:
+                self._kagome_beams.append(self._spawn_kagome_beam(width, height, initial_y=0.2))
+
+    def cell_color_override(
+        self,
+        style_id: str,
+        col: int,
+        row: int,
+        red_mix: float,
+    ) -> tuple[float, tuple[int, int, int]] | None:
+        """Return `(intensity_0_to_1, target_rgb)` for animated cell `(col, row)`, or `None` if calm."""
+        if not self.enabled or self._pause_until_ts is not None:
+            return None
+
+        if style_id == "seigaiha":
+            hit = self.cell_intensity(col, row)
+            if hit is None:
+                return None
+            inten, ring_idx, local_u = hit
+            blue_rgb = _OCEAN_WAVE_BLUE_RINGS[ring_idx]
+            if ring_idx == 3 and abs(local_u) < 0.42:
+                blue_rgb = (125, 211, 252)
+            rgb = _lerp_rgb(blue_rgb, _SELECTION_RED_RINGS[ring_idx], red_mix) if red_mix > 0.005 else blue_rgb
+            return inten, rgb
+
+        if style_id == "asanoha":
+            meta = asanoha_cell_facet_meta(col, row)
+            if meta is None:
+                return None
+            col_band, facet_seq, tier = meta
+            if col_band != self._asanoha_col_band:
+                return None
+            # Facet-ordered phase: facet 0 (green) -> 1 (yellow) -> 2 (blue) -> 3 (red) sequentially!
+            eff_y = float(row) + facet_seq * 1.65
+            delta = self._asanoha_front_y - eff_y
+            if delta <= 0.0 or delta >= 16.0:
+                return None
+            inten = (0.5 - 0.5 * math.cos(math.pi * (delta / 3.5))) if delta < 3.5 else (
+                1.0 if delta < 7.5 else (0.5 + 0.5 * math.cos(math.pi * ((delta - 7.5) / 8.5)))
+            )
+            if inten <= 0.02:
+                return None
+            # Brilliant diamond flash at leading tip, dispersing through prismatic spectrum in the trail!
+            if delta < 2.2:
+                prism_rgb = _DIAMOND_PRISM_SPECTRUM[0]
+            else:
+                idx_a = (self._asanoha_hue_seed + tier + facet_seq) % (len(_DIAMOND_PRISM_SPECTRUM) - 1) + 1
+                idx_b = (idx_a % (len(_DIAMOND_PRISM_SPECTRUM) - 1)) + 1
+                frac = min(1.0, (delta - 2.2) / 10.0)
+                prism_rgb = _lerp_rgb(_DIAMOND_PRISM_SPECTRUM[idx_a], _DIAMOND_PRISM_SPECTRUM[idx_b], frac)
+            rgb = _lerp_rgb(prism_rgb, _SELECTION_RED_RINGS[min(3, facet_seq)], red_mix) if red_mix > 0.005 else prism_rgb
+            return inten, rgb
+
+        if style_id == "shippo":
+            if col < 0 or row < 0 or col >= self._shippo_field_w or row >= self._shippo_field_h:
+                return None
+            idx = row * self._shippo_field_w + col
+            sp = self._shippo_splash[idx]
+            w_val = self._shippo_wave_sum[idx]
+            coll = self._shippo_collision[idx]
+            lvl = SHIPPO_RAIN_LEVELS.get(self.rain_intensity, SHIPPO_RAIN_LEVELS[DEFAULT_RAIN_INTENSITY])
+            heat = float(lvl["heat"])  # 0.0 on sprinkles -> 0.55 on storm -> 1.0 on downpour!
+
+            if sp > 0.06:
+                inten = min(1.0, sp * 1.25)
+                # At downpour intensity, impacting droplets blaze white-coral -> Vermilion Red!
+                calm_drop = _SHIPPO_RAINDROP_RINGS[0]
+                hot_drop = _lerp_rgb(_DOWNPOUR_DROP_RED, _DOWNPOUR_DROP_CORE, min(1.0, sp))
+                rgb = _lerp_rgb(calm_drop, hot_drop, heat)
+            elif w_val > 0.045:
+                inten = min(1.0, w_val * 0.95 + coll * 0.35)
+                crest_t = min(1.0, w_val)
+                water_rgb = _lerp_rgb(_SHIPPO_RAINDROP_RINGS[2], _SHIPPO_RAINDROP_RINGS[1], crest_t)
+                if coll > 0.06:
+                    # Constructive collision between 2+ overlapping water rings!
+                    foam_mix = min(1.0, coll * 1.4)
+                    water_rgb = _lerp_rgb(water_rgb, _SHIPPO_RAINDROP_RINGS[4], foam_mix)
+                if heat > 0.01:
+                    # High rain intensity + colliding wave energy drives droplets & colliding crests Red!
+                    red_drive = min(1.0, heat * (0.58 + 0.42 * crest_t) + coll * heat * 0.9)
+                    hot_wave = _lerp_rgb(_DOWNPOUR_WAVE_RED, _DOWNPOUR_DROP_RED, min(1.0, coll + 0.3))
+                    rgb = _lerp_rgb(water_rgb, hot_wave, red_drive)
+                else:
+                    rgb = water_rgb
+            else:
+                return None
+
+            if red_mix > 0.005:
+                rgb = _lerp_rgb(rgb, _SELECTION_RED_RINGS[2], red_mix)
+            return inten, rgb
+
+        if style_id == "kikko" and self._kikko_streams:
+            k_meta = kikko_cell_hex_meta(col, row)
+            if k_meta is None:
+                return None
+            hc, hr, ring = k_meta
+            total_inten = 0.0
+            hits = 0
+            for chain_map, pos_f, _spd, _clen in self._kikko_streams:
+                step_idx = chain_map.get((hc, hr))
+                if step_idx is None:
+                    continue
+                delta = pos_f - (float(step_idx) + 0.32 * ring)
+                if 0.0 < delta < 3.2:
+                    s_int = (delta / 0.7) if delta < 0.7 else (1.0 if delta < 1.4 else max(0.0, 1.0 - (delta - 1.4) / 1.8))
+                    if s_int > 0.02:
+                        total_inten += s_int
+                        hits += 1
+            if total_inten <= 0.02:
+                return None
+            inten = min(1.0, total_inten)
+            gold_rgb = _KIKKO_KINTSUGI_GOLD[ring]
+            if hits >= 2:
+                # Two Kintsugi trails meeting flare warm white-gold!
+                gold_rgb = _lerp_rgb(gold_rgb, (254, 249, 195), 0.65)
+            rgb = _lerp_rgb(gold_rgb, _SELECTION_RED_RINGS[2 + ring], red_mix) if red_mix > 0.005 else gold_rgb
+            return inten, rgb
+
+        if style_id == "kagome" and self._kagome_beams:
+            total_inten = 0.0
+            any_tip = False
+            hits = 0
+            for x0, d_sign, front_y, _spd in self._kagome_beams:
+                beam_x = x0 + d_sign * float(row)
+                perp = abs(float(col) - beam_x)
+                if perp > 3.2:
+                    continue
+                delta_y = front_y - float(row)
+                if delta_y <= -1.5 or delta_y >= 13.0:
+                    continue
+                along = ((delta_y + 1.5) / 3.0) if delta_y < 1.5 else max(0.0, 1.0 - (delta_y - 1.5) / 11.5)
+                cross = max(0.0, 1.0 - perp / 3.4)
+                b_int = along * cross
+                if b_int > 0.02:
+                    total_inten += b_int
+                    hits += 1
+                    if delta_y < 2.2 and perp < 1.4:
+                        any_tip = True
+            if total_inten <= 0.02:
+                return None
+            inten = min(1.0, total_inten)
+            base_glow = _KAGOME_FIREFLY_GLOW[1 if (any_tip or hits >= 2) else 0]
+            rgb = _lerp_rgb(base_glow, _SELECTION_RED_RINGS[2], red_mix) if red_mix > 0.005 else base_glow
+            return inten, rgb
+
+        return None
+
+    def cell_intensity(self, col: int, row: int) -> tuple[float, int, float] | None:
+        """If `(col, row)` belongs to the single active Seigaiha horizon, return `(intensity, ring_idx, local_u)`."""
+        if not self.enabled or self._active_horizon is None:
+            return None
+        meta = seigaiha_cell_horizon_meta(col, row)
+        if meta is None:
+            return None
+        horizon_k, ring_idx, local_u = meta
+        if horizon_k != self._active_horizon:
+            return None
+
+        delta = self._front_x - float(col)
+        if delta <= 0.0 or delta >= self.TOTAL_SPAN_COLS:
+            return None
+
+        if delta < self.RAMP_IN_COLS:
+            u_in = delta / self.RAMP_IN_COLS
+            inten = 0.5 - 0.5 * math.cos(math.pi * u_in)
+        elif delta < self.RAMP_IN_COLS + self.FULL_ARCH_COLS:
+            inten = 1.0
+        else:
+            u_out = (delta - self.RAMP_IN_COLS - self.FULL_ARCH_COLS) / self.RAMP_OUT_COLS
+            inten = 0.5 + 0.5 * math.cos(math.pi * u_out)
+
+        if inten <= 0.01:
+            return None
+        return inten, ring_idx, local_u
+
+    def needs_live_repaint(self, now: float, style_id: str | None = None) -> bool:
+        """Return `True` when a Wagara animation sweep is actively moving or its pause just expired."""
+        st = style_id or _ACTIVE_BACKGROUND_ID
+        if not self.enabled or st == "muji":
+            return False
+        if self._last_ts is None or self._style_id != st:
+            return True
+        if self._pause_until_ts is not None:
+            return now >= self._pause_until_ts
+        return True
+
+
+_WAVE_ANIMATOR = SeigaihaWaveAnimator()
+
+
+def get_wave_animator() -> SeigaihaWaveAnimator:
+    """Return the global `SeigaihaWaveAnimator` controller."""
+    return _WAVE_ANIMATOR
+
+
+def is_wave_animation_enabled() -> bool:
+    """Return whether Ocean Wave Horizon Animation is enabled."""
+    return _WAVE_ANIMATOR.enabled
+
+
+def set_wave_animation_enabled(enabled: bool) -> None:
+    """Enable or disable the Wagara Canvas Animation immediately."""
+    was_enabled = _WAVE_ANIMATOR.enabled
+    _WAVE_ANIMATOR.enabled = bool(enabled)
+    if _WAVE_ANIMATOR.enabled and not was_enabled:
+        _WAVE_ANIMATOR.reset()
+
+
+def get_rain_intensity() -> str:
+    """Return active Shippō raindrop intensity (`mist`..`downpour`, default `sprinkles`)."""
+    return _WAVE_ANIMATOR.rain_intensity
+
+
+def set_rain_intensity(level: str) -> str:
+    """Update active Shippō raindrop intensity (`mist`, `sprinkles`, `shower`, `storm`, `downpour`)."""
+    clean = level.strip().lower()
+    if clean not in SHIPPO_RAIN_LEVELS:
+        valid = ", ".join(RAIN_INTENSITY_ORDER)
+        raise ValueError(f"Unknown rain intensity {level!r}. Choose from: {valid}")
+    if _WAVE_ANIMATOR.rain_intensity != clean:
+        _WAVE_ANIMATOR.rain_intensity = clean
+        if _ACTIVE_BACKGROUND_ID == "shippo":
+            _WAVE_ANIMATOR.reset()
+    return clean
+
+
+def trigger_wave_selection_pulse(now: float | None = None) -> None:
+    """Flash the active ocean wave quickly to Vermilion Red and back to Blue (~1s)."""
+    _WAVE_ANIMATOR.trigger_selection_pulse(now)
+
+
+def get_active_look_id() -> str:
+    """Return the active Look / Frame Style ID (`bento`, `urushi`, `wagara`, `shoji`)."""
+    return _ACTIVE_LOOK_ID
+
+
+def get_active_look_style() -> LookStyleSpec:
+    """Return the active `LookStyleSpec`."""
+    return LOOK_STYLES.get(_ACTIVE_LOOK_ID, LOOK_STYLES[DEFAULT_LOOK_STYLE_ID])
+
+
+def set_active_look_style(look_id: str) -> LookStyleSpec:
+    """Set the active Look / Frame Style (`bento`, `urushi`, `wagara`, `shoji`)."""
+    global _ACTIVE_LOOK_ID
+    clean = (look_id or "").strip().lower()
+    if clean not in LOOK_STYLES:
+        valid = ", ".join(LOOK_STYLE_ORDER)
+        raise ValueError(f"Unknown look style {look_id!r}. Choose from: {valid}")
+    _ACTIVE_LOOK_ID = clean
+    return LOOK_STYLES[clean]
+
+
+def get_footer_version_text() -> str:
+    """Return the sticky right-aligned footer version string (e.g. `Tanukura TUI v0.1.0`)."""
+    return _FOOTER_VERSION_TEXT
+
+
+def set_footer_version_text(text: str) -> None:
+    """Customize or reset the sticky right-aligned footer version string."""
+    global _FOOTER_VERSION_TEXT
+    _FOOTER_VERSION_TEXT = text
+
+
+def get_active_theme() -> BentoTheme:
+    """Return the currently active `BentoTheme`."""
+    return _ACTIVE_THEME
+
+
+def get_active_background_id() -> str:
+    """Return the currently active Japanese Wagara background ID."""
+    return _ACTIVE_BACKGROUND_ID
+
+
+def set_active_appearance(
+    theme: BentoTheme | None = None,
+    background_id: str | None = None,
+    look_id: str | None = None,
+) -> None:
+    """Update the active runtime theme, Wagara background, and/or Look Style immediately."""
+    global _ACTIVE_THEME, _ACTIVE_BACKGROUND_ID, _ACTIVE_LOOK_ID
+    if theme is not None:
+        _ACTIVE_THEME = theme
+    if background_id is not None and background_id in WAGARA_BACKGROUNDS:
+        _ACTIVE_BACKGROUND_ID = background_id
+    if look_id is not None and look_id in LOOK_STYLES:
+        _ACTIVE_LOOK_ID = look_id
+
+
+# Universal fixed-column option slots (X-coordinates never move across rows or pages)
+FOOTER_SLOTS: tuple[tuple[str, str, str], ...] = (
+    ("tab", "Tab", "section"),
+    ("move", "↑/↓", "move"),
+    ("select", "Enter", "open"),
+    ("toggle", "Space", "toggle"),
+    ("standards", "s", "specs"),
+    ("json", "j", "json"),
+    ("settings", "i", "settings"),
+    ("web", "w", "web"),
+    ("back", "Esc", "back"),
+    ("exit", "Ctrl+Q", "exit"),
+)
+
+ANSI_RESET = "\x1b[0m"
+ANSI_BOLD = "\x1b[1m"
+ANSI_NORMAL_INTENSITY = "\x1b[22m"
+ANSI_DEFAULT_FG = "\x1b[39m"
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b"
+    r"(?:"
+    r"\[[0-9;?]*[a-zA-Z]"
+    r"|"
+    r"\][0-9]*;[^\x1b]*(?:\x1b\\|\x07)"
+    r"|"
+    r"\[\?[0-9;]*[a-zA-Z]"
+    r"|"
+    r"[()][AB0-9]"
+    r")"
+)
+_ANSI_TOKEN_RE = re.compile(r"(\x1b\[[0-9;?]*[a-zA-Z])")
+
+_BOX_TOP_LEFT = frozenset({"╭", "┌", "┏", "╔"})
+_BOX_TOP_RIGHT = frozenset({"╮", "┐", "┓", "╗"})
+_BOX_BOT_LEFT = frozenset({"╰", "└", "┗", "╚"})
+_BOX_BOT_RIGHT = frozenset({"╯", "┘", "┛", "╝"})
+_BOX_SIDE_LEFT = frozenset({"│", "┃", "║", "┆", "├", "┣", "╠", "╭", "┌", "┏", "╔", "╰", "└", "┗", "╚"})
+_BOX_SIDE_RIGHT = frozenset({"│", "┃", "║", "┆", "┤", "┫", "╣", "╮", "┐", "┓", "╗", "╯", "┘", "┛", "╝"})
+
+
+def seigaiha_circle_glyph(col: int, row: int, *, style_id: str | None = None) -> str:
+    """Return the deterministic 1-cell Wagara character at `(col, row)`."""
+    return wagara_glyph_for_style(style_id or _ACTIVE_BACKGROUND_ID, col, row)
+
+
+def fg_hex(hex_color: str) -> str:
+    """Return 24-bit truecolor foreground SGR sequence for `#RRGGBB`."""
+    clean = hex_color.lstrip("#")
+    if len(clean) != 6:
+        return ""
+    r = int(clean[0:2], 16)
+    g = int(clean[2:4], 16)
+    b = int(clean[4:6], 16)
+    return f"\x1b[38;2;{r};{g};{b}m"
+
+
+def paint(hex_color: str, text: str, *, bold: bool = False, reset: bool = True) -> str:
+    """Colorize `text` with truecolor hex, optionally preserving outer bold when `reset=False`."""
+    prefix = f"{ANSI_BOLD}{fg_hex(hex_color)}" if bold else fg_hex(hex_color)
+    suffix = ANSI_RESET if reset else ANSI_DEFAULT_FG
+    return f"{prefix}{text}{suffix}"
+
+
+def strip_ansi(text: str) -> str:
+    """Remove all ANSI CSI/OSC escape sequences from `text`."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+try:
+    from wcwidth import wcswidth as _wcswidth_fn  # type: ignore[import-not-found]
+    from wcwidth import wcwidth as _wcwidth_fn  # type: ignore[import-not-found]
+except ImportError:
+    _wcwidth_fn = None
+    _wcswidth_fn = None
+
+
+def char_cell_width(ch: str) -> int:
+    """Return terminal cell width (0, 1, or 2) of a single character."""
+    if not ch or ch in ("\r", "\n"):
+        return 0
+    if 0x2800 <= ord(ch) <= 0x28FF:
+        return 1
+    if _wcwidth_fn is not None:
+        w = int(_wcwidth_fn(ch))
+        if w >= 0:
+            return w
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Cf") or ord(ch) < 32:
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def visual_cell_width(text: str) -> int:
+    """Compute exact terminal column width of `text` (ignoring ANSI codes, CJK = 2 cells)."""
+    plain = strip_ansi(text)
+    if not plain:
+        return 0
+    if _wcswidth_fn is not None:
+        w = int(_wcswidth_fn(plain))
+        if w >= 0:
+            return w
+    return sum(char_cell_width(c) for c in plain)
+
+
+def slice_visual_cells(text: str, start_cell: int, width_cells: int) -> str:
+    """Extract a substring spanning `[start_cell, start_cell + width_cells)` in exact terminal cells."""
+    if width_cells <= 0:
+        return ""
+    plain = strip_ansi(text)
+    end_cell = start_cell + width_cells
+    pos = 0
+    out: list[str] = []
+    out_cells = 0
+
+    for ch in plain:
+        cw = char_cell_width(ch)
+        if cw == 0:
+            if start_cell <= pos < end_cell and out:
+                out.append(ch)
+            continue
+        ch_start = pos
+        ch_end = pos + cw
+        pos = ch_end
+
+        if ch_end <= start_cell:
+            continue
+        if ch_start >= end_cell:
+            break
+
+        if ch_start < start_cell:
+            overlap = min(ch_end, end_cell) - start_cell
+            out.append(" " * overlap)
+            out_cells += overlap
+            continue
+
+        if ch_end > end_cell:
+            rem = end_cell - ch_start
+            out.append(" " * rem)
+            out_cells += rem
+            break
+
+        out.append(ch)
+        out_cells += cw
+
+    if out_cells < width_cells:
+        out.append(" " * (width_cells - out_cells))
+    return "".join(out)
+
+
+def _scroll_window_continuous(
+    text: str,
+    width_cells: int,
+    elapsed_sec: float,
+    *,
+    step_sec: float = MARQUEE_STEP_SEC,
+    gap: str = MARQUEE_GAP,
+) -> str:
+    """Scroll `text` continuously in a wraparound loop only when `visual_cell_width(text) > width_cells`."""
+    text_cells = visual_cell_width(text)
+    if text_cells <= width_cells:
+        return slice_visual_cells(text, 0, width_cells)
+
+    step = step_sec if step_sec > 0 else MARQUEE_STEP_SEC
+    cycle = f"{text}{gap}"
+    cycle_cells = max(1, visual_cell_width(cycle))
+    offset = int(max(0.0, elapsed_sec) / step) % cycle_cells
+    doubled = f"{cycle}{cycle}"
+    return slice_visual_cells(doubled, offset, width_cells)
+
+
+def format_marquee_container_text(
+    section_name: str,
+    elapsed_sec: float = 0.0,
+    *,
+    inner_width: int = CONTAINER_INNER_CELLS,
+    step_sec: float = MARQUEE_STEP_SEC,
+) -> str:
+    """Format the 24-cell inner text of `狸 [<container>]`, scrolling continuously if it overflows."""
+    plain = strip_ansi(section_name)
+    if " · " in plain:
+        cat, subject = plain.split(" · ", 1)
+        prefix = f"{cat} · "
+        prefix_cells = visual_cell_width(prefix)
+        if prefix_cells < inner_width - 3:
+            subj_budget = inner_width - prefix_cells
+            window = _scroll_window_continuous(subject, subj_budget, elapsed_sec, step_sec=step_sec)
+            return f"{prefix}{window}"
+
+    return _scroll_window_continuous(plain, inner_width, elapsed_sec, step_sec=step_sec)
+
+
+def format_fixed_footer_bar(
+    section_name: str,
+    active_slots: Collection[str],
+    *,
+    elapsed_sec: float = 0.0,
+    inner_width: int = CONTAINER_INNER_CELLS,
+    step_sec: float = MARQUEE_STEP_SEC,
+    slots: Sequence[tuple[str, str, str]] | None = None,
+    brand_glyph: str = "狸",
+) -> str:
+    """Render the pinned, non-jumping bottom bar where every option slot sits at a fixed X column."""
+    thm = _ACTIVE_THEME
+    slot_defs = slots if slots is not None else FOOTER_SLOTS
+    container_inner = format_marquee_container_text(
+        section_name,
+        elapsed_sec=elapsed_sec,
+        inner_width=inner_width,
+        step_sec=step_sec,
+    )
+    glyph_prefix = f"{fg_hex(thm.primary)}{brand_glyph} " if brand_glyph else ""
+    badge = (
+        f"{ANSI_NORMAL_INTENSITY}{glyph_prefix}"
+        f"{fg_hex(BORDER_ZINC)}[{fg_hex(thm.cream)}{ANSI_BOLD}{container_inner}"
+        f"{ANSI_NORMAL_INTENSITY}{fg_hex(BORDER_ZINC)}]"
+    )
+
+    sep = f" {fg_hex(SLOT_SEPARATOR)}· "
+    rendered_slots: list[str] = []
+    for slot_id, key_lbl, desc_lbl in slot_defs:
+        if slot_id in active_slots:
+            rendered_slots.append(
+                f"{fg_hex(thm.cream)}{ANSI_BOLD}{key_lbl}{ANSI_NORMAL_INTENSITY}"
+                f" {fg_hex(TEXT_SECONDARY)}{desc_lbl}"
+            )
+        else:
+            rendered_slots.append(f"{fg_hex(SLOT_DISABLED)}{key_lbl} {desc_lbl}")
+
+    return f"{badge}  {sep.join(rendered_slots)}{ANSI_RESET}"
+
+
+def compose_sticky_footer_row(
+    left_footer: str,
+    usable_cols: int,
+    *,
+    version_text: str | None = None,
+) -> str:
+    """Pin `Tanukura TUI vX.Y.Z` flush-right on the bottom footer row so it stays sticky across all screens."""
+    ver = _FOOTER_VERSION_TEXT if version_text is None else version_text
+    if not ver or usable_cols < 28:
+        clipped, _ = _clip_ansi_cells(left_footer, usable_cols)
+        return clipped
+
+    thm = _ACTIVE_THEME
+    if " v" in ver:
+        prod_name, ver_num = ver.rsplit(" v", 1)
+        right_styled = (
+            f"{fg_hex(SLOT_SEPARATOR)}│ "
+            f"{fg_hex(TEXT_SECONDARY)}{prod_name} "
+            f"{fg_hex(thm.cream)}{ANSI_BOLD}v{ver_num}{ANSI_RESET}"
+        )
+    else:
+        right_styled = f"{fg_hex(SLOT_SEPARATOR)}│ {fg_hex(thm.cream)}{ANSI_BOLD}{ver}{ANSI_RESET}"
+
+    right_w = visual_cell_width(right_styled)
+    if usable_cols <= right_w + 10:
+        clipped, _ = _clip_ansi_cells(left_footer, usable_cols)
+        return clipped
+
+    left_budget = usable_cols - right_w - 2
+    left_w = visual_cell_width(left_footer)
+    if left_w > left_budget:
+        left_part, left_used = _clip_ansi_cells(left_footer, left_budget)
+    else:
+        left_part, left_used = left_footer, left_w
+
+    gap = " " * max(2, usable_cols - left_used - right_w)
+    return f"{left_part}{gap}{right_styled}"
+
+
+def format_footer_instructions(
+    section_name: str,
+    bindings: Sequence[tuple[str, str]] | None = None,
+    *,
+    active_slots: Collection[str] | None = None,
+    elapsed_sec: float = 0.0,
+) -> str:
+    """Backwards-compatible wrapper routing to the fixed-column status bar."""
+    if active_slots is not None:
+        return format_fixed_footer_bar(section_name, active_slots, elapsed_sec=elapsed_sec)
+    inferred: set[str] = {"exit"}
+    if bindings:
+        joined = " ".join(k.lower() + " " + d.lower() for k, d in bindings)
+        if "tab" in joined:
+            inferred.add("tab")
+        if "move" in joined or "scroll" in joined:
+            inferred.add("move")
+        if "enter" in joined or "open" in joined or "run" in joined or "apply" in joined:
+            inferred.add("select")
+        if "toggle" in joined or "space" in joined:
+            inferred.add("toggle")
+        if "standard" in joined or "spec" in joined:
+            inferred.add("standards")
+        if "json" in joined:
+            inferred.add("json")
+        if "setting" in joined or "sync" in joined:
+            inferred.add("settings")
+        if "web" in joined or "8760" in joined:
+            inferred.add("web")
+        if "back" in joined:
+            inferred.add("back")
+    return format_fixed_footer_bar(section_name, inferred, elapsed_sec=elapsed_sec)
+
+
+def format_branded_heading(heading_text: str, *, brand_glyph: str = "狸") -> str:
+    """Format `狸 <heading_text>` with glyph in active Primary accent and heading in active Cream."""
+    thm = _ACTIVE_THEME
+    prefix = f"{fg_hex(thm.primary)}{brand_glyph} " if brand_glyph else ""
+    return f"{ANSI_BOLD}{prefix}{fg_hex(thm.cream)}{heading_text}{ANSI_RESET}"
+
+
+def format_status_dot(health: str, *, reset: bool = True) -> str:
+    """Return colored status glyph (`●` green/yellow/red when ON, `○` grey when OFF)."""
+    if health == "ok":
+        return paint(STATUS_GREEN, "●", reset=reset)
+    if health == "warning":
+        return paint(STATUS_YELLOW, "●", reset=reset)
+    if health == "error":
+        return paint(STATUS_RED, "●", reset=reset)
+    return paint(STATUS_GREY, "○", reset=reset)
+
+
+def format_cartridge_row_label(name: str, health: str, *, brand_glyph: str = "狸") -> str:
+    """Format toggle pill + label (`[● ON ] 狸 <Name>`, `▐● ON ▌`, `{● ON }`, `(● ON )`) per active LookStyle."""
+    thm = _ACTIVE_THEME
+    look = get_active_look_style()
+    is_on = health != "off"
+    dot = format_status_dot(health, reset=False)
+    state_txt = "ON " if is_on else "OFF"
+    state_col = thm.cream if is_on else STATUS_GREY
+    bracket_col = TEXT_SECONDARY if is_on else STATUS_GREY
+    glyph_part = f"{fg_hex(thm.primary)}{brand_glyph} " if brand_glyph else ""
+    return (
+        f"{fg_hex(bracket_col)}{look.pill_open}{dot} {fg_hex(state_col)}{state_txt}{fg_hex(bracket_col)}{look.pill_close} "
+        f"{glyph_part}{fg_hex(thm.cream)}{name}{ANSI_RESET}"
+    )
+
+
+def format_icon_row_label(icon: str, icon_color: str, heading: str) -> str:
+    """Format `<icon> <heading>` with colored icon and active theme cream heading."""
+    thm = _ACTIVE_THEME
+    resolved_icon_col = icon_color
+    if icon_color == ICON_BLUE:
+        resolved_icon_col = thm.action
+    elif icon_color == ICON_ORANGE:
+        resolved_icon_col = thm.secondary
+    elif icon_color == ICON_CYAN:
+        resolved_icon_col = thm.focus
+    return f"{fg_hex(resolved_icon_col)}{icon} {fg_hex(thm.cream)}{heading}{ANSI_RESET}"
+
+
+def render_horizontal_red_rule(
+    total_width: int,
+    *,
+    junction_col: int | None = None,
+    junction_char: str | None = None,
+    is_bottom: bool = False,
+    color_hex: str | None = None,
+) -> str:
+    """Render a full-width structural rule honoring the active LookStyle (`─`/`┬`, `━`/`┳`, `═`/`╦`, `┄`)."""
+    w = max(1, total_width)
+    look = get_active_look_style()
+    h_ch = look.rule_horiz
+    if junction_char is not None and look.id == "bento":
+        j_ch = junction_char
+    else:
+        j_ch = look.rule_bot_t if (is_bottom or junction_char == "┴") else look.rule_top_t
+    rc = fg_hex(color_hex or _ACTIVE_THEME.primary)
+    if junction_col is not None and 0 <= junction_col < w:
+        left_len = junction_col
+        right_len = max(0, w - junction_col - 1)
+        return f"{rc}{h_ch * left_len}{j_ch}{h_ch * right_len}{ANSI_RESET}"
+    return f"{rc}{h_ch * w}{ANSI_RESET}"
+
+
+def render_bento_header_box(
+    heading: str,
+    title: str,
+    badge: str = "",
+    *,
+    min_inner_width: int = 44,
+    border_color: str = BORDER_ZINC,
+    brand_glyph: str = "狸",
+) -> list[str]:
+    """Render a 3-line Hanko header box honoring the active `LookStyle` (`bento`, `urushi`, `wagara`, `shoji`)."""
+    thm = _ACTIVE_THEME
+    look = get_active_look_style()
+    resolved_border = thm.secondary if border_color == ICON_ORANGE else border_color
+    glyph_part = f"{fg_hex(thm.primary)}{brand_glyph} " if brand_glyph else ""
+    top_label_styled = (
+        f" {glyph_part}"
+        f"{fg_hex(thm.cream)}{ANSI_BOLD}{heading}{ANSI_NORMAL_INTENSITY}{fg_hex(resolved_border)} "
+    )
+    top_label_cells = visual_cell_width(top_label_styled)
+
+    left_body = f"  {fg_hex(thm.primary)}印  {fg_hex(thm.cream)}{ANSI_BOLD}{title}{ANSI_RESET}"
+    right_body = f"{fg_hex(TEXT_SECONDARY)}({badge.strip()}){ANSI_RESET}  " if badge.strip() else "  "
+
+    left_cells = visual_cell_width(left_body)
+    right_cells = visual_cell_width(right_body)
+
+    inner_width = max(min_inner_width, top_label_cells + 4, left_cells + right_cells + 2)
+
+    dash_budget = inner_width - top_label_cells
+    left_dashes = 1
+    right_dashes = max(2, dash_budget - left_dashes)
+    inner_width = left_dashes + top_label_cells + right_dashes
+    middle_gap = " " * max(1, inner_width - left_cells - right_cells)
+
+    bc = fg_hex(resolved_border)
+    top_line = f"{bc}{look.tl}{look.horiz * left_dashes}{top_label_styled}{look.horiz * right_dashes}{look.tr}{ANSI_RESET}"
+    mid_line = f"{bc}{look.vert}{ANSI_RESET}{left_body}{middle_gap}{right_body}{bc}{look.vert}{ANSI_RESET}"
+    bot_line = f"{bc}{look.bl}{look.horiz * inner_width}{look.br}{ANSI_RESET}"
+    return [top_line, mid_line, bot_line]
+
+
+def render_section_container_box(
+    kanji_badge: str,
+    english_heading: str,
+    rendered_rows: Sequence[str],
+    *,
+    outer_width: int,
+    selected: bool,
+    truncate_fn: Callable[[str, int], str],
+    left_margin: int = 0,
+) -> list[str]:
+    """Render a left-pane section container honoring the active `LookStyle` (`bento`, `urushi`, `wagara`, `shoji`)."""
+    thm = _ACTIVE_THEME
+    look = get_active_look_style()
+    margin_pad = " " * max(0, left_margin)
+    box_outer = max(18, outer_width - max(0, left_margin))
+
+    border_hex = thm.primary if selected else SLOT_DISABLED
+    heading_hex = thm.cream if selected else TEXT_SECONDARY
+    heading_weight = ANSI_BOLD if selected else ""
+    bc = fg_hex(border_hex)
+
+    tl = look.tl if selected else look.inactive_tl
+    tr = look.tr if selected else look.inactive_tr
+    bl = look.bl if selected else look.inactive_bl
+    br = look.br if selected else look.inactive_br
+    hz = look.horiz if selected else look.inactive_horiz
+    vt = look.vert if selected else look.inactive_vert
+
+    inner_width = max(16, box_outer - 2)
+    left_dashes = 1
+    prefix_plain_w = 1 + visual_cell_width(kanji_badge) + 1
+    max_heading_cells = max(4, inner_width - left_dashes - prefix_plain_w - 2)
+    safe_heading = english_heading
+    if visual_cell_width(safe_heading) > max_heading_cells:
+        safe_heading = slice_visual_cells(safe_heading, 0, max(1, max_heading_cells - 1)).rstrip() + "…"
+
+    title_span = (
+        f" {fg_hex(thm.primary)}{kanji_badge} "
+        f"{heading_weight}{fg_hex(heading_hex)}{safe_heading}{ANSI_NORMAL_INTENSITY}{bc} "
+    )
+    title_cells = visual_cell_width(title_span)
+    right_dashes = max(1, inner_width - left_dashes - title_cells)
+    actual_inner = left_dashes + title_cells + right_dashes
+
+    lines: list[str] = [f"{margin_pad}{bc}{tl}{hz * left_dashes}{title_span}{hz * right_dashes}{tr}{ANSI_RESET}"]
+    row_content_max = max(4, actual_inner - 1)
+
+    for row_str in rendered_rows:
+        clipped = truncate_fn(row_str, row_content_max)
+        used = visual_cell_width(clipped)
+        pad = " " * max(0, actual_inner - used)
+        lines.append(f"{margin_pad}{bc}{vt}{ANSI_RESET}{clipped}{pad}{bc}{vt}{ANSI_RESET}")
+
+    lines.append(f"{margin_pad}{bc}{bl}{hz * actual_inner}{br}{ANSI_RESET}")
+    return lines
+
+
+def _parse_ansi_row_cells(line: str, width: int) -> list[tuple[str, str, int]]:
+    """Parse an ANSI-styled line into exact `width` column entries `(char, sgr_state, cell_width)`."""
+    cells: list[tuple[str, str, int]] = []
+    sgr_state = ""
+    col = 0
+
+    for tok in _ANSI_TOKEN_RE.split(line):
+        if not tok:
+            continue
+        if _ANSI_TOKEN_RE.fullmatch(tok):
+            if tok == ANSI_RESET:
+                sgr_state = ""
+            else:
+                sgr_state += tok
+            continue
+        for ch in tok:
+            cw = char_cell_width(ch)
+            if cw <= 0:
+                continue
+            if col + cw > width:
+                while col < width:
+                    cells.append((" ", "", 1))
+                    col += 1
+                return cells
+            cells.append((ch, sgr_state, cw))
+            col += 1
+            if cw == 2:
+                cells.append(("", "", 0))
+                col += 1
+            if col >= width:
+                return cells
+
+    while col < width:
+        cells.append((" ", "", 1))
+        col += 1
+    return cells
+
+
+def _mark_pane_boxes_and_text(
+    grid: list[list[tuple[str, str, int]]],
+    protected: list[list[bool]],
+    solid_object: list[list[bool]],
+    x_start: int,
+    x_end: int,
+) -> None:
+    """Mark Bento interiors (`╭..╮` through `╰..╯`) and text spans inside pane `[x_start, x_end)`."""
+    h = len(grid)
+    w = len(grid[0]) if h > 0 else 0
+    in_box = [[False] * w for _ in range(h)]
+    active_boxes: list[tuple[int, int]] = []
+
+    for y in range(h):
+        row = grid[y]
+        x = x_start
+        new_boxes: list[tuple[int, int]] = []
+        while x < x_end:
+            ch = row[x][0]
+            if ch in _BOX_TOP_LEFT:
+                rx = x + 1
+                while rx < x_end and row[rx][0] not in _BOX_TOP_RIGHT:
+                    rx += 1
+                if rx < x_end and row[rx][0] in _BOX_TOP_RIGHT:
+                    new_boxes.append((x, rx))
+                    x = rx + 1
+                    continue
+            x += 1
+
+        continuing: list[tuple[int, int]] = []
+        for lx, rx in [*active_boxes, *new_boxes]:
+            lch = row[lx][0] if lx < x_end else ""
+            rch = row[rx][0] if rx < x_end else ""
+            if lch in _BOX_SIDE_LEFT and rch in _BOX_SIDE_RIGHT:
+                for bx in range(lx, rx + 1):
+                    in_box[y][bx] = True
+                    protected[y][bx] = True
+                    solid_object[y][bx] = True
+                if not (lch in _BOX_BOT_LEFT and rch in _BOX_BOT_RIGHT):
+                    continuing.append((lx, rx))
+        active_boxes = continuing
+
+        # Protect foreground text runs + inter-word gaps (<= 3 spaces), leaving 4+ blank runs open for Wagara!
+        run_start = -1
+        run_end = -1
+        for tx in range(x_start, x_end):
+            if in_box[y][tx]:
+                continue
+            ch, _, cw = row[tx]
+            if cw == 0 or ch != " ":
+                fg_end = tx + (1 if cw == 2 else 0)
+                if run_start < 0:
+                    run_start = tx
+                    run_end = fg_end
+                elif tx - run_end <= 4:
+                    run_end = fg_end
+                else:
+                    span_l = max(x_start, run_start - 2 if run_start - x_start <= 4 else run_start)
+                    span_r = min(x_end - 1, run_end)
+                    for sx in range(span_l, span_r + 1):
+                        protected[y][sx] = True
+                        solid_object[y][sx] = True
+                    run_start = tx
+                    run_end = fg_end
+        if run_start >= 0:
+            span_l = max(x_start, run_start - 2 if run_start - x_start <= 4 else run_start)
+            span_r = min(x_end - 1, run_end)
+            for sx in range(span_l, span_r + 1):
+                protected[y][sx] = True
+                solid_object[y][sx] = True
+
+
+def apply_canvas_circle_pattern(
+    body_lines: Sequence[str],
+    total_width: int,
+    *,
+    divider_col: int | None = None,
+    theme: BentoTheme | None = None,
+    background_id: str | None = None,
+    now_ts: float | None = None,
+    animate_wave: bool | None = None,
+) -> list[str]:
+    """Composite the active Japanese Wagara background with 4-edge + Bento fade & Seigaiha wave animation."""
+    thm = theme or _ACTIVE_THEME
+    bg_style = background_id or _ACTIVE_BACKGROUND_ID
+
+    h = len(body_lines)
+    w = max(1, total_width)
+    if h == 0:
+        return []
+    if bg_style == "muji":
+        return list(body_lines)
+
+    grid = [_parse_ansi_row_cells(ln, w) for ln in body_lines]
+    protected = [[False] * w for _ in range(h)]
+    solid_object = [[False] * w for _ in range(h)]
+
+    for y in range(h):
+        for x in range(w):
+            ch, _, cw = grid[y][x]
+            if cw == 0 or ch != " ":
+                protected[y][x] = True
+                solid_object[y][x] = True
+
+    if divider_col is not None and 0 <= divider_col < w:
+        for y in range(h):
+            protected[y][divider_col] = True
+            solid_object[y][divider_col] = True
+        _mark_pane_boxes_and_text(grid, protected, solid_object, 0, divider_col)
+        _mark_pane_boxes_and_text(grid, protected, solid_object, divider_col + 1, w)
+    else:
+        _mark_pane_boxes_and_text(grid, protected, solid_object, 0, w)
+
+    sgr_near = fg_hex(thm.canvas_near_black)
+    sgr_mid = fg_hex(thm.canvas_mid)
+    sgr_far = fg_hex(thm.canvas_grey)
+
+    rgb_near = _hex_to_rgb_tuple(thm.canvas_near_black)
+    rgb_mid = _hex_to_rgb_tuple(thm.canvas_mid)
+    rgb_far = _hex_to_rgb_tuple(thm.canvas_grey)
+
+    use_wave = (bg_style != "muji") and (
+        _WAVE_ANIMATOR.enabled if animate_wave is None else bool(animate_wave)
+    )
+    red_mix = 0.0
+    if use_wave:
+        ts = time.monotonic() if now_ts is None else now_ts
+        _WAVE_ANIMATOR.advance(ts, w, h, style_id=bg_style)
+        red_mix = _WAVE_ANIMATOR.red_pulse_mix(ts)
+
+    out_lines: list[str] = []
+    for y in range(h):
+        d_top_bot = min(y + 1, h - y)
+        parts: list[str] = []
+        cur_sgr = ""
+
+        for x in range(w):
+            ch, sgr, cw = grid[y][x]
+            if cw == 0:
+                continue
+            if protected[y][x]:
+                if sgr != cur_sgr:
+                    if cur_sgr:
+                        parts.append(ANSI_RESET)
+                    if sgr:
+                        parts.append(sgr)
+                    cur_sgr = sgr
+                parts.append(ch)
+                continue
+
+            # 4-edge fade: top, bottom, left window edge (`x + 1`), AND right window edge (`w - x`)!
+            dist = min(d_top_bot, x + 1, w - x)
+            if divider_col is not None:
+                dist = min(dist, abs(x - divider_col))
+
+            if dist > 1:
+                y0, y1 = max(0, y - 1), min(h - 1, y + 1)
+                x0, x1 = max(0, x - 1), min(w - 1, x + 1)
+                found_1 = False
+                for ny in range(y0, y1 + 1):
+                    row_solid = solid_object[ny]
+                    for nx in range(x0, x1 + 1):
+                        if row_solid[nx]:
+                            found_1 = True
+                            break
+                    if found_1:
+                        break
+                if found_1:
+                    dist = 1
+                elif dist > 2:
+                    y2_0, y2_1 = max(0, y - 2), min(h - 1, y + 2)
+                    x2_0, x2_1 = max(0, x - 2), min(w - 1, x + 2)
+                    found_2 = False
+                    for ny in range(y2_0, y2_1 + 1):
+                        row_solid = solid_object[ny]
+                        for nx in range(x2_0, x2_1 + 1):
+                            if row_solid[nx]:
+                                found_2 = True
+                                break
+                        if found_2:
+                            break
+                    if found_2:
+                        dist = 2
+
+            glyph = wagara_glyph_for_style(bg_style, x, y)
+            if glyph == " ":
+                if cur_sgr:
+                    parts.append(ANSI_RESET)
+                    cur_sgr = ""
+                parts.append(" ")
+                continue
+
+            target_sgr = sgr_near if dist <= 1 else (sgr_mid if dist == 2 else sgr_far)
+            if use_wave:
+                anim_hit = _WAVE_ANIMATOR.cell_color_override(bg_style, x, y, red_mix)
+                if anim_hit is not None:
+                    inten, target_wave_rgb = anim_hit
+                    base_rgb = rgb_near if dist <= 1 else (rgb_mid if dist == 2 else rgb_far)
+                    # Respect 4-edge & Bento 1-cell halo so animations duck gently into near-black next to borders!
+                    halo_atten = 0.24 if dist <= 1 else (0.64 if dist == 2 else 1.0)
+                    r_c, g_c, b_c = _lerp_rgb(base_rgb, target_wave_rgb, inten * halo_atten)
+                    target_sgr = f"\x1b[38;2;{r_c};{g_c};{b_c}m"
+
+            if target_sgr != cur_sgr:
+                if cur_sgr:
+                    parts.append(ANSI_RESET)
+                parts.append(target_sgr)
+                cur_sgr = target_sgr
+            parts.append(glyph)
+
+        if cur_sgr:
+            parts.append(ANSI_RESET)
+        out_lines.append("".join(parts))
+
+    return out_lines
+
+
+# ---------------------------------------------------------------------------
+# 42-Line Web-UI-Style Bento Showcase Card for Theme & Wagara Studio
+# ---------------------------------------------------------------------------
+
+
+def _clip_ansi_cells(text: str, max_cells: int) -> tuple[str, int]:
+    """Clip `text` to at most `max_cells` visual cells while preserving 24-bit ANSI SGR color sequences."""
+    if max_cells <= 0:
+        return "", 0
+    out: list[str] = []
+    used = 0
+    saw_ansi = False
+    for tok in _ANSI_TOKEN_RE.split(text):
+        if not tok:
+            continue
+        if _ANSI_TOKEN_RE.fullmatch(tok):
+            out.append(tok)
+            saw_ansi = True
+            continue
+        for ch in tok:
+            cw = char_cell_width(ch)
+            if cw <= 0:
+                continue
+            if used + cw > max_cells:
+                if saw_ansi:
+                    out.append(ANSI_RESET)
+                return "".join(out), used
+            out.append(ch)
+            used += cw
+    if saw_ansi:
+        out.append(ANSI_RESET)
+    return "".join(out), used
+
+
+def _pad_card_row(content: str, inner_width: int, border_sgr: str, vert_ch: str = "│") -> str:
+    """Wrap `content` inside `│ ... │` padded to exact `inner_width` visual cells (preserving ANSI color)."""
+    used = visual_cell_width(content)
+    if used > inner_width:
+        clipped, clipped_used = _clip_ansi_cells(content, inner_width)
+        pad = " " * max(0, inner_width - clipped_used)
+        return f"{border_sgr}{vert_ch}{ANSI_RESET}{clipped}{pad}{border_sgr}{vert_ch}{ANSI_RESET}"
+    pad = " " * (inner_width - used)
+    return f"{border_sgr}{vert_ch}{ANSI_RESET}{content}{pad}{border_sgr}{vert_ch}{ANSI_RESET}"
+
+
+def render_appearance_bento_card(
+    theme: BentoTheme,
+    bg_spec: WagaraBackgroundSpec,
+    *,
+    card_width: int = 66,
+    card_height: int = 42,
+    is_active: bool = False,
+    is_default: bool = False,
+    focus_mode: str = "theme",
+    look_spec: LookStyleSpec | None = None,
+) -> list[str]:
+    """Render a 42-line Web-UI-Style Bento Card showcasing `look_spec` + `theme` + `bg_spec`."""
+    look = look_spec or get_active_look_style()
+    outer_w = max(48, card_width)
+    inner_w = outer_w - 2
+    target_h = max(40, card_height)
+
+    bc = fg_hex(theme.primary)
+    pc = fg_hex(theme.primary)
+    cc = fg_hex(theme.cream)
+    sc = fg_hex(theme.secondary)
+    fc = fg_hex(theme.focus)
+    ac = fg_hex(theme.action)
+    zc = fg_hex(SLOT_DISABLED)
+    tc = fg_hex(TEXT_SECONDARY)
+    v_ch = look.vert
+
+    if focus_mode == "look":
+        card_kind_lbl = "TUI LOOK & FRAME CARD"
+        kanji_crest = look.kanji
+        main_title = look.name
+        sub_text = look.subtitle
+        lore_text = f"Architectural frame joinery ({look.tl}{look.horiz}{look.tr} / {look.rule_horiz}{look.rule_top_t}{look.rule_horiz}) paired with {look.pill_open}ON{look.pill_close} pills."
+    elif focus_mode == "background":
+        card_kind_lbl = "WAGARA BACKGROUND CARD"
+        kanji_crest = bg_spec.kanji
+        main_title = bg_spec.name
+        sub_text = bg_spec.subtitle
+        lore_text = bg_spec.lore
+    else:
+        card_kind_lbl = "COLOR THEME BENTO CARD"
+        kanji_crest = theme.kanji
+        main_title = theme.name
+        sub_text = theme.subtitle
+        lore_text = theme.lore
+
+    top_span = f" {pc}狸 {cc}{ANSI_BOLD}{card_kind_lbl}{ANSI_NORMAL_INTENSITY}{bc} "
+    top_dashes = max(1, inner_w - 1 - visual_cell_width(top_span))
+    top_border = f"{bc}{look.tl}{look.horiz}{top_span}{look.horiz * top_dashes}{look.tr}{ANSI_RESET}"
+    bot_border = f"{bc}{look.bl}{look.horiz * inner_w}{look.br}{ANSI_RESET}"
+    sec_divider = f"{bc}{look.mid_l}{look.horiz * inner_w}{look.mid_r}{ANSI_RESET}"
+
+    pills: list[str] = []
+    if is_active:
+        pills.append(f"{fg_hex(STATUS_GREEN)}{ANSI_BOLD}[● ACTIVE]{ANSI_RESET}")
+    if is_default:
+        pills.append(f"{sc}[DEFAULT]{ANSI_RESET}")
+    elif focus_mode == "theme" and not theme.builtin:
+        pills.append(f"{fc}[CUSTOM]{ANSI_RESET}")
+    pill_str = " ".join(pills)
+
+    title_left = f"  {pc}{kanji_crest}  {cc}{ANSI_BOLD}{main_title}{ANSI_RESET}"
+    gap_w = max(1, inner_w - visual_cell_width(title_left) - visual_cell_width(pill_str) - 2)
+    title_row = f"{title_left}{' ' * gap_w}{pill_str}  "
+
+    lore_wrapped = textwrap.wrap(lore_text, width=max(30, inner_w - 4))[:2]
+    while len(lore_wrapped) < 2:
+        lore_wrapped.append("")
+
+    p_ratio = wcag_contrast_on_black(theme.primary)
+    c_ratio = wcag_contrast_on_black(theme.cream)
+
+    def _aligned_swatch_row(
+        l_hex: str,
+        l_label: str,
+        l_suffix: str,
+        r_hex: str,
+        r_label: str,
+        r_suffix: str,
+        *,
+        left_col_cells: int = 32,
+    ) -> str:
+        """Format a 2-column palette swatch row with exact vertical alignment of both `██` and `#HEX` columns."""
+        left_cell = f"  {fg_hex(l_hex)}██{ANSI_RESET} {l_label:<7} {tc}{l_hex}{l_suffix}{ANSI_RESET}"
+        pad_mid = " " * max(2, left_col_cells - visual_cell_width(left_cell))
+        right_cell = f"{fg_hex(r_hex)}██{ANSI_RESET} {r_label:<6} {tc}{r_hex}{r_suffix}{ANSI_RESET}"
+        return f"{left_cell}{pad_mid}{right_cell}"
+
+    body_rows: list[str] = [
+        _pad_card_row("", inner_w, bc, v_ch),
+        _pad_card_row(title_row, inner_w, bc, v_ch),
+        _pad_card_row(f"  {tc}{sub_text[: inner_w - 4]}{ANSI_RESET}", inner_w, bc, v_ch),
+        _pad_card_row(f"  {fg_hex(STATUS_GREY)}{lore_wrapped[0]}{ANSI_RESET}", inner_w, bc, v_ch),
+        _pad_card_row(f"  {fg_hex(STATUS_GREY)}{lore_wrapped[1]}{ANSI_RESET}", inner_w, bc, v_ch),
+        sec_divider,
+        _pad_card_row(
+            f"  {cc}{ANSI_BOLD}Palette Swatches & WCAG Contrast:{ANSI_RESET}  "
+            f"{tc}Look: {cc}{look.kanji} {look.id}{ANSI_RESET}",
+            inner_w,
+            bc,
+            v_ch,
+        ),
+        _pad_card_row(
+            _aligned_swatch_row(
+                theme.primary,
+                "Primary",
+                f" ({p_ratio}:1)",
+                theme.cream,
+                "Cream",
+                f" ({c_ratio}:1)",
+            ),
+            inner_w,
+            bc,
+            v_ch,
+        ),
+        _pad_card_row(
+            _aligned_swatch_row(
+                theme.secondary,
+                "Preset",
+                "",
+                theme.focus,
+                "Focus",
+                "",
+            ),
+            inner_w,
+            bc,
+            v_ch,
+        ),
+        _pad_card_row(
+            _aligned_swatch_row(
+                theme.action,
+                "Action",
+                "",
+                theme.canvas_grey,
+                "Wagara",
+                f"→{theme.canvas_near_black}",
+            ),
+            inner_w,
+            bc,
+            v_ch,
+        ),
+        _pad_card_row(
+            f"  {tc}Sample Pills:{ANSI_RESET} "
+            f"{tc}{look.pill_open}{format_status_dot('ok', reset=False)} {cc}ON {tc}{look.pill_close}{ANSI_RESET} "
+            f"{tc}{look.pill_open}{format_status_dot('warning', reset=False)} {cc}WARN{tc}{look.pill_close}{ANSI_RESET} "
+            f"{fg_hex(STATUS_GREY)}{look.pill_open}○ OFF{look.pill_close}{ANSI_RESET} "
+            f"{sc}◆ Preset{ANSI_RESET}  {fc}{look.pointer.strip()} Active{ANSI_RESET}",
+            inner_w,
+            bc,
+            v_ch,
+        ),
+        sec_divider,
+        _pad_card_row(
+            f"  {pc}{bg_spec.kanji}{ANSI_RESET} {cc}{ANSI_BOLD}Live Wagara Canvas:{ANSI_RESET} "
+            f"{tc}{bg_spec.name} (1-cell halo){ANSI_RESET}",
+            inner_w,
+            bc,
+            v_ch,
+        ),
+    ]
+
+    footer_section_count = 5
+    vp_rows = max(14, target_h - 2 - len(body_rows) - footer_section_count)
+
+    vp_w = max(32, inner_w - 4)
+    mini_w = min(38, vp_w - 8)
+    mini_x0 = (vp_w - mini_w) // 2
+    mini_x1 = mini_x0 + mini_w - 1
+    mini_y0 = max(2, (vp_rows - 6) // 2)
+    mini_y1 = mini_y0 + 5
+
+    mini_inner = mini_w - 2
+    mini_title = f" {pc}薬莢 {cc}{ANSI_BOLD}MINI BENTO{ANSI_NORMAL_INTENSITY}{pc} "
+    mini_dashes = max(1, mini_inner - 1 - visual_cell_width(mini_title))
+    mini_box_rows = [
+        f"{pc}{look.tl}{look.horiz}{mini_title}{look.horiz * mini_dashes}{look.tr}{ANSI_RESET}",
+        _pad_card_row(f"{fc}{ANSI_BOLD}{look.pointer}{tc}{look.pill_open}{format_status_dot('ok', reset=False)} {cc}ON {tc}{look.pill_close} {pc}狸 {cc}Chroma Canon{ANSI_RESET}", mini_inner, pc, v_ch),
+        _pad_card_row(f"  {fg_hex(STATUS_GREY)}{look.pill_open}○ OFF{look.pill_close} {pc}狸 {cc}Sonic Synthesis{ANSI_RESET}", mini_inner, pc, v_ch),
+        _pad_card_row(f"  {sc}◆ {cc}Theme : {theme.name[:16]}{ANSI_RESET}", mini_inner, pc, v_ch),
+        _pad_card_row(f"  {ac}▸ {cc}Style : {look.kanji} {look.id} · {bg_spec.id}{ANSI_RESET}", mini_inner, pc, v_ch),
+        f"{pc}{look.bl}{look.horiz * mini_inner}{look.br}{ANSI_RESET}",
+    ]
+
+    sgr_near = fg_hex(theme.canvas_near_black)
+    sgr_mid = fg_hex(theme.canvas_mid)
+    sgr_far = fg_hex(theme.canvas_grey)
+
+    for vy in range(vp_rows):
+        if mini_y0 <= vy <= mini_y1:
+            left_wing: list[str] = []
+            for vx in range(mini_x0):
+                d_edge = min(vy + 1, vp_rows - vy, vx + 1, mini_x0 - vx)
+                g = " " if bg_spec.id == "muji" else wagara_glyph_for_style(bg_spec.id, vx, vy)
+                col_sgr = sgr_near if d_edge <= 1 else (sgr_mid if d_edge == 2 else sgr_far)
+                left_wing.append(" " if g == " " else f"{col_sgr}{g}{ANSI_RESET}")
+
+            right_wing: list[str] = []
+            for vx in range(mini_x1 + 1, vp_w):
+                d_edge = min(vy + 1, vp_rows - vy, vp_w - vx, vx - mini_x1)
+                g = " " if bg_spec.id == "muji" else wagara_glyph_for_style(bg_spec.id, vx, vy)
+                col_sgr = sgr_near if d_edge <= 1 else (sgr_mid if d_edge == 2 else sgr_far)
+                right_wing.append(" " if g == " " else f"{col_sgr}{g}{ANSI_RESET}")
+
+            row_str = f"  {''.join(left_wing)}{mini_box_rows[vy - mini_y0]}{''.join(right_wing)}  "
+            body_rows.append(_pad_card_row(row_str, inner_w, bc, v_ch))
+        else:
+            chars: list[str] = []
+            for vx in range(vp_w):
+                d_vp = min(vy + 1, vp_rows - vy, vx + 1, vp_w - vx)
+                dx_box = max(mini_x0 - vx, 0, vx - mini_x1)
+                dy_box = max(mini_y0 - vy, 0, vy - mini_y1)
+                d_box = max(dx_box, dy_box)
+                dist = min(d_vp, d_box)
+                g = " " if bg_spec.id == "muji" else wagara_glyph_for_style(bg_spec.id, vx, vy)
+                col_sgr = sgr_near if dist <= 1 else (sgr_mid if dist == 2 else sgr_far)
+                chars.append(" " if g == " " else f"{col_sgr}{g}{ANSI_RESET}")
+            body_rows.append(_pad_card_row(f"  {''.join(chars)}  ", inner_w, bc, v_ch))
+
+    body_rows.extend(
+        [
+            sec_divider,
+            _pad_card_row(
+                f"  {fc}▸ Space / Enter:{ANSI_RESET} {cc}Activate {focus_mode.title()} live{ANSI_RESET}",
+                inner_w,
+                bc,
+                v_ch,
+            ),
+            _pad_card_row(
+                f"  {sc}◆ l / a / r / n:{ANSI_RESET} {tc}Look mode · Animation · Rain · New theme{ANSI_RESET}",
+                inner_w,
+                bc,
+                v_ch,
+            ),
+            _pad_card_row(
+                f"  {ac}↕ Right Scroll :{ANSI_RESET} {cc}PgDn/PgUp{tc} or {cc}←/→{tc} ({target_h} lines){ANSI_RESET}",
+                inner_w,
+                bc,
+                v_ch,
+            ),
+            _pad_card_row(
+                f"  {zc}Card Geometry  : {outer_w}×{target_h} Card · Look={look.id} · Built-in={theme.builtin if focus_mode == 'theme' else True}{ANSI_RESET}",
+                inner_w,
+                bc,
+                v_ch,
+            ),
+        ]
+    )
+
+    return [top_border, *body_rows, bot_border]
+
+
+def compute_responsive_list_width(total_cols: int, *, min_right_cols: int = 54) -> int:
+    """Compute baseline left-pane width (expanded dynamically by `vt_tui` when Bentos need more room)."""
+    if total_cols < 80:
+        return max(38, total_cols // 2)
+    gutter = compute_pane_gutter(total_cols - 1)
+    available_left = total_cols - min_right_cols - 2 * gutter - 2
+    return max(54, min(86, available_left))
