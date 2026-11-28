@@ -10,10 +10,12 @@ Provides:
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import os
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -21,6 +23,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import IO, Any
 
+from tanukura_tui.capabilities import get_active_capabilities
 from tanukura_tui.ui import (
     ANSI_BOLD,
     ANSI_RESET,
@@ -71,6 +74,8 @@ CURSOR_SHOW = "\x1b[?25h"
 CURSOR_HOME = "\x1b[H"
 CLEAR_SCREEN = "\x1b[2J"
 CLEAR_TO_EOL = "\x1b[K"
+SYNC_OUTPUT_ON = "\x1b[?2026h"
+SYNC_OUTPUT_OFF = "\x1b[?2026l"
 DIM_ON = "\x1b[2m"
 REVERSE_ON = "\x1b[7m"
 REVERSE_OFF = "\x1b[27m"
@@ -366,6 +371,8 @@ def compose_framed_screen(
     usable_cols: int,
     rows_avail: int,
     divider_col: int | None = None,
+    protected_rects: Sequence[tuple[int, int, int, int]] | None = None,
+    now_ts: float | None = None,
 ) -> list[str]:
     """Assemble the framed screen using the active LookStyle, Theme, Wagara background & sticky version footer."""
     thm = get_active_theme()
@@ -390,6 +397,8 @@ def compose_framed_screen(
         padded_body,
         usable_cols,
         divider_col=divider_col,
+        protected_rects=protected_rects,
+        now_ts=now_ts,
     )
 
     top_rule = render_horizontal_red_rule(usable_cols, junction_col=divider_col, is_bottom=False)
@@ -399,19 +408,78 @@ def compose_framed_screen(
     return [truncate_ansi_cells(ln, usable_cols) for ln in frame]
 
 
-def write_pinned_frame(output: IO[str], frame: list[str]) -> None:
+def write_pinned_frame(output: IO[str], frame: list[str], *, sync: bool | None = None) -> None:
     """Paint `frame` without a trailing newline on the bottom row so Row 1 never scrolls off."""
+    use_sync = get_active_capabilities().sync_output if sync is None else sync
     joined = "\r\n".join(f"{line}{CLEAR_TO_EOL}" for line in frame)
-    payload = f"{CURSOR_HOME}{joined}\x1b[J"
+    core = f"{CURSOR_HOME}{joined}\x1b[J"
+    payload = f"{SYNC_OUTPUT_ON}{core}{SYNC_OUTPUT_OFF}" if use_sync else core
     with contextlib.suppress(Exception):
         output.write(payload)
         output.flush()
+
+
+class FrameDiffer:
+    """Row-level frame diff renderer emitting only dirty rows inside DEC `?2026` synchronized output."""
+
+    def __init__(self) -> None:
+        self._last_frame: list[str] | None = None
+
+    def reset(self) -> None:
+        self._last_frame = None
+
+    def write_frame(self, output: IO[str], frame: list[str], *, sync: bool | None = None) -> int:
+        """Emit only rows that changed since the previous frame; returns count of rows written."""
+        use_sync = get_active_capabilities().sync_output if sync is None else sync
+        prev = self._last_frame
+        if prev is None or len(prev) != len(frame):
+            write_pinned_frame(output, frame, sync=use_sync)
+            self._last_frame = list(frame)
+            return len(frame)
+
+        dirty_indices = [idx for idx, line in enumerate(frame) if line != prev[idx]]
+        if not dirty_indices:
+            return 0
+        if len(dirty_indices) == len(frame):
+            write_pinned_frame(output, frame, sync=use_sync)
+            self._last_frame = list(frame)
+            return len(frame)
+
+        chunks = [f"\x1b[{idx + 1};1H{frame[idx]}{CLEAR_TO_EOL}" for idx in dirty_indices]
+        core = "".join(chunks)
+        payload = f"{SYNC_OUTPUT_ON}{core}{SYNC_OUTPUT_OFF}" if use_sync else core
+        with contextlib.suppress(Exception):
+            output.write(payload)
+            output.flush()
+        self._last_frame = list(frame)
+        return len(dirty_indices)
 
 
 _session_lock = threading.Lock()
 _session_depth = 0
 _saved_termios: Any = None
 _saved_win_modes: tuple[tuple[int, int], tuple[int, int]] | None = None
+_active_session_stream: IO[str] | None = None
+_atexit_registered = False
+
+
+def _emergency_restore_terminal() -> None:
+    """Idempotent `atexit` / signal safety net so crashed sessions never leave a broken terminal."""
+    global _session_depth, _saved_termios, _saved_win_modes, _active_session_stream
+    if _session_depth <= 0 and _saved_termios is None and _saved_win_modes is None:
+        return
+    _restore_win_vt_modes(_saved_win_modes)
+    _saved_win_modes = None
+    if _HAS_TERMIOS and _saved_termios is not None:
+        with contextlib.suppress(Exception):
+            _termios.tcsetattr(sys.stdin.fileno(), _termios.TCSADRAIN, _saved_termios)
+        _saved_termios = None
+    stream = _active_session_stream or sys.stdout
+    with contextlib.suppress(Exception):
+        stream.write(SYNC_OUTPUT_OFF + CURSOR_SHOW + ALT_SCREEN_OFF)
+        stream.flush()
+    _active_session_stream = None
+    _session_depth = 0
 
 
 def _enable_win_vt_modes() -> tuple[tuple[int, int], tuple[int, int]] | None:
@@ -456,18 +524,37 @@ def _restore_win_vt_modes(saved: tuple[tuple[int, int], tuple[int, int]] | None)
 
 @contextlib.contextmanager
 def bento_terminal_session(output: IO[str] | None = None) -> Iterator[None]:
-    """Reentrant alternate-screen + raw-mode session with zero external dependencies."""
-    global _session_depth, _saved_termios, _saved_win_modes
+    """Reentrant alternate-screen + raw-mode session with crash-safe `atexit` & signal restoration."""
+    global _session_depth, _saved_termios, _saved_win_modes, _active_session_stream, _atexit_registered
     stream = output if output is not None else sys.stdout
+    prev_sigterm: Any = None
+    installed_sigterm = False
     with _session_lock:
+        if not _atexit_registered:
+            atexit.register(_emergency_restore_terminal)
+            _atexit_registered = True
         _session_depth += 1
         if _session_depth == 1:
+            _active_session_stream = stream
             _saved_win_modes = _enable_win_vt_modes()
             if _HAS_TERMIOS:
                 with contextlib.suppress(Exception):
                     fd = sys.stdin.fileno()
                     _saved_termios = _termios.tcgetattr(fd)
                     _tty.setraw(fd)
+            if threading.current_thread() is threading.main_thread():
+                with contextlib.suppress(Exception):
+                    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+                    def _on_sigterm(signum: int, frame_obj: Any) -> None:
+                        _emergency_restore_terminal()
+                        if callable(prev_sigterm):
+                            prev_sigterm(signum, frame_obj)
+                        else:
+                            raise SystemExit(128 + signum)
+
+                    signal.signal(signal.SIGTERM, _on_sigterm)
+                    installed_sigterm = True
             with contextlib.suppress(Exception):
                 stream.write(ALT_SCREEN_ON + CLEAR_SCREEN + CURSOR_HOME + CURSOR_HIDE)
                 stream.flush()
@@ -475,8 +562,11 @@ def bento_terminal_session(output: IO[str] | None = None) -> Iterator[None]:
         yield
     finally:
         with _session_lock:
-            _session_depth -= 1
+            _session_depth = max(0, _session_depth - 1)
             if _session_depth == 0:
+                if installed_sigterm and threading.current_thread() is threading.main_thread():
+                    with contextlib.suppress(Exception):
+                        signal.signal(signal.SIGTERM, prev_sigterm)
                 _restore_win_vt_modes(_saved_win_modes)
                 _saved_win_modes = None
                 if _HAS_TERMIOS and _saved_termios is not None:
@@ -484,8 +574,9 @@ def bento_terminal_session(output: IO[str] | None = None) -> Iterator[None]:
                         _termios.tcsetattr(sys.stdin.fileno(), _termios.TCSADRAIN, _saved_termios)
                     _saved_termios = None
                 with contextlib.suppress(Exception):
-                    stream.write(CURSOR_SHOW + ALT_SCREEN_OFF)
+                    stream.write(SYNC_OUTPUT_OFF + CURSOR_SHOW + ALT_SCREEN_OFF)
                     stream.flush()
+                _active_session_stream = None
 
 
 @dataclass
@@ -605,6 +696,7 @@ class BentoSectionMenu:
 
         self._marquee_epoch = self._clock()
         self._footer_hint = self._compute_footer()
+        self._differ = FrameDiffer()
 
     @property
     def section_index(self) -> int:
@@ -784,10 +876,11 @@ class BentoSectionMenu:
             usable_cols=usable_cols,
             rows_avail=rows_avail,
             divider_col=divider_col,
+            now_ts=self._clock(),
         )
 
     def _paint(self) -> None:
-        write_pinned_frame(self._output, self._frame())
+        self._differ.write_frame(self._output, self._frame())
 
     def _wait_key(self) -> str:
         last_size = self._size()
@@ -797,14 +890,17 @@ class BentoSectionMenu:
             if k:
                 return k
             cur_size = self._size()
+            if cur_size != last_size:
+                self._differ.reset()
             cur_footer = self._compute_footer()
-            anim_tick = (not self._custom_key_source) and get_wave_animator().needs_live_repaint(self._clock())
+            anim_tick = get_wave_animator().needs_live_repaint(self._clock())
             if cur_size != last_size or cur_footer != last_footer or anim_tick:
                 last_size = cur_size
                 last_footer = cur_footer
                 self._paint()
 
     def run(self) -> BentoMenuResult:
+        self._differ.reset()
         while True:
             self._paint()
             key = self._wait_key()
@@ -916,6 +1012,7 @@ class BentoMenu:
         self._right_pane_focused = False
         self._marquee_epoch = self._clock()
         self._footer_hint = self._compute_footer()
+        self._differ = FrameDiffer()
 
     @property
     def highlighted(self) -> BentoMenuItem | None:
@@ -1049,10 +1146,11 @@ class BentoMenu:
             usable_cols=usable_cols,
             rows_avail=rows_avail,
             divider_col=divider_col,
+            now_ts=self._clock(),
         )
 
     def _paint(self) -> None:
-        write_pinned_frame(self._output, self._frame())
+        self._differ.write_frame(self._output, self._frame())
 
     def _wait_key(self) -> str:
         last_size = self._size()
@@ -1062,14 +1160,17 @@ class BentoMenu:
             if k:
                 return k
             cur_size = self._size()
+            if cur_size != last_size:
+                self._differ.reset()
             cur_footer = self._compute_footer()
-            anim_tick = (not self._custom_key_source) and get_wave_animator().needs_live_repaint(self._clock())
+            anim_tick = get_wave_animator().needs_live_repaint(self._clock())
             if cur_size != last_size or cur_footer != last_footer or anim_tick:
                 last_size = cur_size
                 last_footer = cur_footer
                 self._paint()
 
     def run(self) -> BentoMenuResult:
+        self._differ.reset()
         if self._items and self._items[self._cursor].disabled:
             self._move(1)
         while True:
@@ -1154,6 +1255,7 @@ class BentoPager:
         self._clock = clock
         self._epoch = self._clock()
         self._top = 0
+        self._differ = FrameDiffer()
 
     @property
     def in_json_mode(self) -> bool:
@@ -1199,10 +1301,11 @@ class BentoPager:
             usable_cols=usable_cols,
             rows_avail=height,
             divider_col=None,
+            now_ts=self._clock(),
         )
 
     def _paint(self) -> None:
-        write_pinned_frame(self._output, self._frame())
+        self._differ.write_frame(self._output, self._frame())
 
     def _wait_key(self) -> str:
         last_size = self._size()
@@ -1212,13 +1315,17 @@ class BentoPager:
             if k:
                 return k
             cur_size = self._size()
+            if cur_size != last_size:
+                self._differ.reset()
             cur_footer = self._footer()
-            if cur_size != last_size or cur_footer != last_footer:
+            anim_tick = get_wave_animator().needs_live_repaint(self._clock())
+            if cur_size != last_size or cur_footer != last_footer or anim_tick:
                 last_size = cur_size
                 last_footer = cur_footer
                 self._paint()
 
     def run(self) -> BentoPagerResult:
+        self._differ.reset()
         while True:
             self._paint()
             key = self._wait_key()
@@ -1283,6 +1390,7 @@ class BentoTextInput:
         self._epoch = self._clock()
         self._chars: list[str] = list(initial)
         self._cursor = len(self._chars)
+        self._differ = FrameDiffer()
 
     def _footer(self) -> str:
         return self._footer_fn(max(0.0, self._clock() - self._epoch))
@@ -1325,10 +1433,11 @@ class BentoTextInput:
             usable_cols=usable_cols,
             rows_avail=height,
             divider_col=None,
+            now_ts=self._clock(),
         )
 
     def _paint(self) -> None:
-        write_pinned_frame(self._output, self._frame())
+        self._differ.write_frame(self._output, self._frame())
 
     def _wait_key(self) -> str:
         last_size = self._size()
@@ -1338,13 +1447,17 @@ class BentoTextInput:
             if k:
                 return k
             cur_size = self._size()
+            if cur_size != last_size:
+                self._differ.reset()
             cur_footer = self._footer()
-            if cur_size != last_size or cur_footer != last_footer:
+            anim_tick = get_wave_animator().needs_live_repaint(self._clock())
+            if cur_size != last_size or cur_footer != last_footer or anim_tick:
                 last_size = cur_size
                 last_footer = cur_footer
                 self._paint()
 
     def run(self) -> BentoTextInputResult:
+        self._differ.reset()
         while True:
             self._paint()
             key = self._wait_key()

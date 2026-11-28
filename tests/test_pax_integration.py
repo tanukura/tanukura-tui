@@ -17,8 +17,12 @@ from tanukura_tui import (
     apply_theme_to_pax,
     get_active_look_id,
     get_active_theme,
+    get_wave_count,
     is_pax_installed,
+    is_wave_animation_enabled,
     set_active_appearance,
+    set_wave_animation_enabled,
+    set_wave_count,
     sync_theme_from_pax,
     to_pax_palette,
 )
@@ -102,8 +106,9 @@ def test_pax_settings_menu_source_and_async_app_run() -> None:
     """Verify Pax `SettingsMenu` source validation/apply/reset and `TuiApp.run_async()`."""
     src = TanukuraTuiSettingsSource(sync_host_theme=False)
     rows = src.rows()
-    assert len(rows) == 5
+    assert len(rows) == 6
     look_row = rows[0]
+    wave_row = rows[4]
 
     try:
         assert src.problem(look_row, "urushi") is None
@@ -113,9 +118,22 @@ def test_pax_settings_menu_source_and_async_app_run() -> None:
         assert src.current(look_row) == "urushi"
         assert get_active_look_id() == "urushi"
 
+        assert src.problem(wave_row, "4") is None
+        assert src.problem(wave_row, "0") is None
+        assert src.problem(wave_row, "5") is not None
+        wave_msg = src.apply(wave_row, "4")
+        assert "4" in wave_msg and get_wave_count() == 4
+        src.apply(wave_row, "0")
+        assert is_wave_animation_enabled() is False
+
         src.reset(look_row)
+        src.reset(wave_row)
         assert get_active_look_id() == "bento"
+        assert get_wave_count() == 2
+        assert is_wave_animation_enabled() is True
     finally:
+        set_wave_animation_enabled(True)
+        set_wave_count(2)
         set_active_appearance(BUILTIN_THEMES["urushi-vermilion"], "seigaiha", "bento")
 
     # Verify `TuiApp.run_async()` executes cleanly inside an active asyncio event loop

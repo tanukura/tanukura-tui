@@ -11,6 +11,11 @@ import unicodedata
 from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
+from tanukura_tui.capabilities import (
+    get_active_capabilities,
+    resolve_look_for_capabilities,
+    sgr_fg_for_hex,
+)
 from tanukura_tui.styles import (
     DEFAULT_LOOK_STYLE_ID,
     LOOK_STYLE_ORDER,
@@ -112,6 +117,9 @@ _DIAMOND_PRISM_SPECTRUM: tuple[tuple[int, int, int], ...] = (
 )
 
 # Zen Pond Raindrop Ripple & Wave-Interference palettes for Shippō
+DEFAULT_WAVE_COUNT = 2
+WAVE_COUNT_ORDER: tuple[int, ...] = (1, 2, 3, 4)
+
 DEFAULT_RAIN_INTENSITY = "sprinkles"
 RAIN_INTENSITY_ORDER: tuple[str, ...] = ("mist", "sprinkles", "shower", "storm", "downpour")
 
@@ -204,21 +212,20 @@ def _lerp_rgb(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tup
 
 
 class SeigaihaWaveAnimator:
-    """Animates ONE single horizontal row of 4-ring Seigaiha arches left-to-right across the horizon.
+    """Animates `1..4` concurrent horizontal rows (default `2`) of 4-ring Seigaiha arches left-to-right.
 
     Physics:
-    - Fades in smoothly from base Wagara grey into the 4-ring Ocean Blue palette on the leading front.
-    - Fills an entire 24-col 4-ring arch (`WAVE_FULL_ARCH_COLS = 22.0`), then fades out in the back
-      of that arch back to the original Wagara color while simultaneously filling the next arch!
-    - Strictly colors ONLY ONE horizon `k` at a time — never two horizontal rows at once.
-    - Once the entire horizon finishes fading out on the right edge, pauses randomly for **1.0 to 10.0s**
-      (hard-coded `(1.0, 10.0)`) before starting on a new horizon!
-    - Pressing `Enter` or `Space` while the animation is active triggers a ~1-second pulse that quickly
-      fades the active wave to Vermilion Red and fades smoothly back into Ocean Blue.
+    - Each wave slot (`1..4`, default `2`) starts at a random timing offset and sweeps left-to-right across
+      a randomly chosen horizon `k`, smoothly ramping in/out between base Wagara grey and 4-ring Ocean Blue.
+    - **Never** assigns two waves to the same unfinished row (`horizon_k` is locked until the wave completely
+      fades off the right edge).
+    - Whenever a wave finishes fading out on the right edge, that slot waits an independent random interval
+      in **`0.5s .. 8.0s`** (`PAUSE_MIN_SEC = 0.5`, `PAUSE_MAX_SEC = 8.0`) before launching on a fresh row.
+    - Pressing `Enter` or `Space` while animation is active triggers a ~1-second Vermilion Red selection pulse.
     """
 
-    PAUSE_MIN_SEC: float = 1.0
-    PAUSE_MAX_SEC: float = 10.0
+    PAUSE_MIN_SEC: float = 0.5
+    PAUSE_MAX_SEC: float = 8.0
     SPEED_COLS_PER_SEC: float = 36.0
     RAMP_IN_COLS: float = 8.0
     FULL_ARCH_COLS: float = 22.0
@@ -229,13 +236,13 @@ class SeigaihaWaveAnimator:
     PULSE_HOLD_END_SEC: float = 0.46
     PULSE_TOTAL_SEC: float = 1.05
 
-    def __init__(self, *, seed: int | None = None) -> None:
+    def __init__(self, *, seed: int | None = None, wave_count: int = DEFAULT_WAVE_COUNT) -> None:
         self.enabled: bool = True
+        self.wave_count: int = max(1, min(4, int(wave_count)))
         self._rng = random.Random(seed)
         self._style_id: str = DEFAULT_BACKGROUND_ID
-        self._active_horizon: int | None = None
-        self._prev_horizon: int | None = None
-        self._front_x: float = 0.0
+        # Each Seigaiha slot: `{"horizon": int | None, "front_x": float, "next_start_ts": float, "prev_horizon": int | None}`
+        self._seigaiha_slots: list[dict[str, Any]] = []
         self._last_ts: float | None = None
         self._pause_until_ts: float | None = None
         self._pulse_start_ts: float | None = None
@@ -263,9 +270,7 @@ class SeigaihaWaveAnimator:
     def reset(self, *, seed: int | None = None) -> None:
         if seed is not None:
             self._rng = random.Random(seed)
-        self._active_horizon = None
-        self._prev_horizon = None
-        self._front_x = 0.0
+        self._seigaiha_slots = []
         self._last_ts = None
         self._pause_until_ts = None
         self._pulse_start_ts = None
@@ -279,21 +284,59 @@ class SeigaihaWaveAnimator:
         self._kikko_streams = []
         self._kagome_beams = []
 
+    def set_wave_count(self, count: int, *, now: float | None = None) -> int:
+        """Adjust concurrent Seigaiha wave row slots (`1..4`) live without resetting in-flight waves."""
+        clamped = max(1, min(4, int(count)))
+        self.wave_count = clamped
+        if not self._seigaiha_slots:
+            return clamped
+        ts = (time.monotonic() if self._last_ts is None else self._last_ts) if now is None else now
+        if len(self._seigaiha_slots) < clamped:
+            while len(self._seigaiha_slots) < clamped:
+                self._seigaiha_slots.append(
+                    {
+                        "horizon": None,
+                        "front_x": 4.0,
+                        "next_start_ts": ts + self._rng.uniform(self.PAUSE_MIN_SEC, self.PAUSE_MAX_SEC),
+                        "prev_horizon": None,
+                    }
+                )
+        elif len(self._seigaiha_slots) > clamped:
+            # Prefer keeping currently visible waves when trimming down
+            active = [s for s in self._seigaiha_slots if s["horizon"] is not None]
+            waiting = [s for s in self._seigaiha_slots if s["horizon"] is None]
+            self._seigaiha_slots = (active + waiting)[:clamped]
+        return clamped
+
+    @property
+    def active_horizons(self) -> tuple[int, ...]:
+        """All currently active (unfinished) Seigaiha wave horizon rows — guaranteed disjoint."""
+        return tuple(int(s["horizon"]) for s in self._seigaiha_slots if s["horizon"] is not None)
+
     @property
     def active_horizon(self) -> int | None:
-        return self._active_horizon
+        horizons = self.active_horizons
+        return horizons[0] if horizons else None
 
     @property
     def is_paused(self) -> bool:
+        if self._style_id == "seigaiha":
+            return bool(self._seigaiha_slots) and all(s["horizon"] is None for s in self._seigaiha_slots)
         return self._pause_until_ts is not None
 
     @property
     def pause_until_ts(self) -> float | None:
+        if self._style_id == "seigaiha":
+            waiting = [float(s["next_start_ts"]) for s in self._seigaiha_slots if s["horizon"] is None]
+            return min(waiting) if waiting else None
         return self._pause_until_ts
 
     @property
     def front_x(self) -> float:
-        return self._front_x
+        for s in self._seigaiha_slots:
+            if s["horizon"] is not None:
+                return float(s["front_x"])
+        return 0.0
 
     def trigger_selection_pulse(self, now: float | None = None) -> None:
         """Trigger quick ~1s Red wave flash on `Enter` / `Space` selection when animation is active."""
@@ -320,12 +363,21 @@ class SeigaihaWaveAnimator:
         u_down = (dt - self.PULSE_HOLD_END_SEC) / (self.PULSE_TOTAL_SEC - self.PULSE_HOLD_END_SEC)
         return 0.5 + 0.5 * math.cos(math.pi * u_down)
 
-    def _pick_horizon(self, body_height: int) -> int:
+    def _pick_available_horizon(
+        self,
+        body_height: int,
+        exclude_active: set[int],
+        prev_horizon: int | None = None,
+    ) -> int | None:
+        """Pick a random horizon `k` not currently occupied by any unfinished wave."""
         max_k = max(1, body_height // 3)
-        candidates = list(range(1, max_k)) if max_k >= 3 else list(range(0, max_k + 1))
-        if len(candidates) > 1 and self._prev_horizon in candidates:
-            candidates = [k for k in candidates if k != self._prev_horizon]
-        return self._rng.choice(candidates)
+        base_pool = list(range(1, max_k)) if max_k >= 3 else list(range(0, max_k + 1))
+        available = [k for k in base_pool if k not in exclude_active]
+        if not available:
+            return None
+        if len(available) > 1 and prev_horizon in available:
+            available = [k for k in available if k != prev_horizon]
+        return self._rng.choice(available)
 
     def _spawn_shippo_drop(self, width: int, height: int, *, initial_age: float = 0.0) -> list[float]:
         """Create one random raindrop `[cx, cy, age, lifetime, speed, amp, red_jitter]`."""
@@ -457,13 +509,30 @@ class SeigaihaWaveAnimator:
         speed = self._rng.uniform(13.0, 19.5)
         return [start_x, dir_sign, initial_y, speed]
 
-    def _start_style_cycle(self, style_id: str, width: int, height: int) -> None:
-        """Initialize animation state (continuous 1..4 multi-stream loops for `shippo`, `kikko`, `kagome`)."""
+    def _start_style_cycle(self, style_id: str, width: int, height: int, *, now: float = 0.0) -> None:
+        """Initialize animation state (`1..4` staggered Seigaiha waves, or continuous loops for other Wagara)."""
         self._style_id = style_id
         self._pause_until_ts = None
         if style_id == "seigaiha":
-            self._active_horizon = self._pick_horizon(height)
-            self._front_x = 14.0 if self._prev_horizon is None else 4.0
+            self._seigaiha_slots = []
+            first_h = self._pick_available_horizon(height, set(), None)
+            self._seigaiha_slots.append(
+                {
+                    "horizon": first_h,
+                    "front_x": self._rng.uniform(6.0, 16.0),
+                    "next_start_ts": now,
+                    "prev_horizon": None,
+                }
+            )
+            for _ in range(1, self.wave_count):
+                self._seigaiha_slots.append(
+                    {
+                        "horizon": None,
+                        "front_x": 4.0,
+                        "next_start_ts": now + self._rng.uniform(self.PAUSE_MIN_SEC, self.PAUSE_MAX_SEC),
+                        "prev_horizon": None,
+                    }
+                )
         elif style_id == "asanoha":
             max_band = max(1, width // 12)
             bands = list(range(1, max_band)) if max_band >= 3 else [0]
@@ -494,7 +563,7 @@ class SeigaihaWaveAnimator:
                 )
 
     def advance(self, now: float, width: int, height: int, *, style_id: str | None = None) -> None:
-        """Advance active Wagara animation or inter-cycle 1–10s pause to monotonic timestamp `now`."""
+        """Advance active Wagara animation and per-slot `0.5s–8.0s` random wave timers to timestamp `now`."""
         active_style = style_id or _ACTIVE_BACKGROUND_ID
         if not self.enabled or active_style == "muji" or height <= 0 or width <= 0:
             return
@@ -505,30 +574,49 @@ class SeigaihaWaveAnimator:
 
         if self._last_ts is None:
             self._last_ts = now
-            self._start_style_cycle(active_style, width, height)
+            self._start_style_cycle(active_style, width, height, now=now)
             return
 
         raw_dt = max(0.0, now - self._last_ts)
         self._last_ts = now
 
-        if self._pause_until_ts is not None:
+        if active_style != "seigaiha" and self._pause_until_ts is not None:
             if now >= self._pause_until_ts:
-                self._start_style_cycle(active_style, width, height)
+                self._start_style_cycle(active_style, width, height, now=now)
             return
 
         step_dt = min(0.5, raw_dt)
 
         if active_style == "seigaiha":
-            self._front_x += self.SPEED_COLS_PER_SEC * step_dt
-            if self._front_x - self.TOTAL_SPAN_COLS >= float(width):
-                self._prev_horizon = self._active_horizon
-                self._active_horizon = None
-                self._pause_until_ts = now + self._rng.uniform(self.PAUSE_MIN_SEC, self.PAUSE_MAX_SEC)
+            if len(self._seigaiha_slots) != self.wave_count:
+                self.set_wave_count(self.wave_count, now=now)
+
+            # 1. Advance every active wave; once it completely exits the right edge, schedule a `0.5s..8.0s` delay
+            for slot in self._seigaiha_slots:
+                if slot["horizon"] is None:
+                    continue
+                slot["front_x"] = float(slot["front_x"]) + self.SPEED_COLS_PER_SEC * step_dt
+                if float(slot["front_x"]) - self.TOTAL_SPAN_COLS >= float(width):
+                    slot["prev_horizon"] = slot["horizon"]
+                    slot["horizon"] = None
+                    slot["next_start_ts"] = now + self._rng.uniform(self.PAUSE_MIN_SEC, self.PAUSE_MAX_SEC)
+
+            # 2. Spawn any waiting slot whose random `0.5s..8.0s` delay has elapsed onto an unoccupied random row
+            for slot in self._seigaiha_slots:
+                if slot["horizon"] is not None or now < float(slot["next_start_ts"]):
+                    continue
+                occupied = {int(s["horizon"]) for s in self._seigaiha_slots if s["horizon"] is not None}
+                picked = self._pick_available_horizon(height, occupied, slot["prev_horizon"])
+                if picked is not None:
+                    slot["horizon"] = picked
+                    slot["front_x"] = 4.0
+                else:
+                    slot["next_start_ts"] = now + self._rng.uniform(self.PAUSE_MIN_SEC, min(2.0, self.PAUSE_MAX_SEC))
         elif active_style == "asanoha":
             # Vertical diamond cascade: ~14 rows/sec, trailing 16 rows behind
             self._asanoha_front_y += 14.0 * step_dt
             if self._asanoha_front_y - 18.0 >= float(height):
-                self._pause_until_ts = now + self._rng.uniform(1.0, 7.0)
+                self._pause_until_ts = now + self._rng.uniform(0.5, 6.0)
         elif active_style == "shippo":
             # Continuous loop — Shippō raindrops NEVER pause!
             self._pause_until_ts = None
@@ -587,7 +675,7 @@ class SeigaihaWaveAnimator:
         red_mix: float,
     ) -> tuple[float, tuple[int, int, int]] | None:
         """Return `(intensity_0_to_1, target_rgb)` for animated cell `(col, row)`, or `None` if calm."""
-        if not self.enabled or self._pause_until_ts is not None:
+        if not self.enabled or (style_id != "seigaiha" and self._pause_until_ts is not None):
             return None
 
         if style_id == "seigaiha":
@@ -724,17 +812,23 @@ class SeigaihaWaveAnimator:
         return None
 
     def cell_intensity(self, col: int, row: int) -> tuple[float, int, float] | None:
-        """If `(col, row)` belongs to the single active Seigaiha horizon, return `(intensity, ring_idx, local_u)`."""
-        if not self.enabled or self._active_horizon is None:
+        """If `(col, row)` belongs to any active Seigaiha wave row, return `(intensity, ring_idx, local_u)`."""
+        if not self.enabled or not self._seigaiha_slots:
             return None
         meta = seigaiha_cell_horizon_meta(col, row)
         if meta is None:
             return None
         horizon_k, ring_idx, local_u = meta
-        if horizon_k != self._active_horizon:
+
+        matched_front_x: float | None = None
+        for slot in self._seigaiha_slots:
+            if slot["horizon"] == horizon_k:
+                matched_front_x = float(slot["front_x"])
+                break
+        if matched_front_x is None:
             return None
 
-        delta = self._front_x - float(col)
+        delta = matched_front_x - float(col)
         if delta <= 0.0 or delta >= self.TOTAL_SPAN_COLS:
             return None
 
@@ -752,12 +846,19 @@ class SeigaihaWaveAnimator:
         return inten, ring_idx, local_u
 
     def needs_live_repaint(self, now: float, style_id: str | None = None) -> bool:
-        """Return `True` when a Wagara animation sweep is actively moving or its pause just expired."""
+        """Return `True` when a Wagara animation sweep is actively moving or a slot timer just expired."""
         st = style_id or _ACTIVE_BACKGROUND_ID
         if not self.enabled or st == "muji":
             return False
         if self._last_ts is None or self._style_id != st:
             return True
+        if st == "seigaiha":
+            if not self._seigaiha_slots:
+                return True
+            return any(
+                s["horizon"] is not None or now >= float(s["next_start_ts"])
+                for s in self._seigaiha_slots
+            )
         if self._pause_until_ts is not None:
             return now >= self._pause_until_ts
         return True
@@ -782,6 +883,22 @@ def set_wave_animation_enabled(enabled: bool) -> None:
     _WAVE_ANIMATOR.enabled = bool(enabled)
     if _WAVE_ANIMATOR.enabled and not was_enabled:
         _WAVE_ANIMATOR.reset()
+
+
+def get_wave_count() -> int:
+    """Return active concurrent Seigaiha wave row count (`1..4`, default `2`)."""
+    return _WAVE_ANIMATOR.wave_count
+
+
+def set_wave_count(count: int) -> int:
+    """Set concurrent Seigaiha wave rows (`1..4`, default `2`), or `0` to turn wave animation off."""
+    val = int(count)
+    if val == 0:
+        set_wave_animation_enabled(False)
+        return _WAVE_ANIMATOR.wave_count
+    if val not in WAVE_COUNT_ORDER:
+        raise ValueError(f"Wave row count must be 0 (off) or 1..4, got {count!r}.")
+    return _WAVE_ANIMATOR.set_wave_count(val)
 
 
 def get_rain_intensity() -> str:
@@ -813,8 +930,9 @@ def get_active_look_id() -> str:
 
 
 def get_active_look_style() -> LookStyleSpec:
-    """Return the active `LookStyleSpec`."""
-    return LOOK_STYLES.get(_ACTIVE_LOOK_ID, LOOK_STYLES[DEFAULT_LOOK_STYLE_ID])
+    """Return the active `LookStyleSpec` (adapted to ASCII borders if `unicode_borders=False`)."""
+    raw = LOOK_STYLES.get(_ACTIVE_LOOK_ID, LOOK_STYLES[DEFAULT_LOOK_STYLE_ID])
+    return resolve_look_for_capabilities(raw)
 
 
 def set_active_look_style(look_id: str) -> LookStyleSpec:
@@ -911,14 +1029,8 @@ def seigaiha_circle_glyph(col: int, row: int, *, style_id: str | None = None) ->
 
 
 def fg_hex(hex_color: str) -> str:
-    """Return 24-bit truecolor foreground SGR sequence for `#RRGGBB`."""
-    clean = hex_color.lstrip("#")
-    if len(clean) != 6:
-        return ""
-    r = int(clean[0:2], 16)
-    g = int(clean[2:4], 16)
-    b = int(clean[4:6], 16)
-    return f"\x1b[38;2;{r};{g};{b}m"
+    """Return foreground SGR sequence for `#RRGGBB` honoring active `TerminalCapabilities`."""
+    return sgr_fg_for_hex(hex_color)
 
 
 def paint(hex_color: str, text: str, *, bold: bool = False, reset: bool = True) -> str:
@@ -1455,6 +1567,7 @@ def apply_canvas_circle_pattern(
     total_width: int,
     *,
     divider_col: int | None = None,
+    protected_rects: Sequence[tuple[int, int, int, int]] | None = None,
     theme: BentoTheme | None = None,
     background_id: str | None = None,
     now_ts: float | None = None,
@@ -1463,12 +1576,13 @@ def apply_canvas_circle_pattern(
     """Composite the active Japanese Wagara background with 4-edge + Bento fade & Seigaiha wave animation."""
     thm = theme or _ACTIVE_THEME
     bg_style = background_id or _ACTIVE_BACKGROUND_ID
+    caps = get_active_capabilities()
 
     h = len(body_lines)
     w = max(1, total_width)
     if h == 0:
         return []
-    if bg_style == "muji":
+    if bg_style == "muji" or caps.glyph_mode != "braille":
         return list(body_lines)
 
     grid = [_parse_ansi_row_cells(ln, w) for ln in body_lines]
@@ -1482,13 +1596,26 @@ def apply_canvas_circle_pattern(
                 protected[y][x] = True
                 solid_object[y][x] = True
 
+    if protected_rects:
+        for rx, ry, rw, rh in protected_rects:
+            y0 = max(0, ry)
+            y1 = min(h, ry + rh)
+            x0 = max(0, rx)
+            x1 = min(w, rx + rw)
+            for py in range(y0, y1):
+                p_row = protected[py]
+                s_row = solid_object[py]
+                for px in range(x0, x1):
+                    p_row[px] = True
+                    s_row[px] = True
+
     if divider_col is not None and 0 <= divider_col < w:
         for y in range(h):
             protected[y][divider_col] = True
             solid_object[y][divider_col] = True
         _mark_pane_boxes_and_text(grid, protected, solid_object, 0, divider_col)
         _mark_pane_boxes_and_text(grid, protected, solid_object, divider_col + 1, w)
-    else:
+    elif not protected_rects:
         _mark_pane_boxes_and_text(grid, protected, solid_object, 0, w)
 
     sgr_near = fg_hex(thm.canvas_near_black)
@@ -1579,7 +1706,7 @@ def apply_canvas_circle_pattern(
                     # Respect 4-edge & Bento 1-cell halo so animations duck gently into near-black next to borders!
                     halo_atten = 0.24 if dist <= 1 else (0.64 if dist == 2 else 1.0)
                     r_c, g_c, b_c = _lerp_rgb(base_rgb, target_wave_rgb, inten * halo_atten)
-                    target_sgr = f"\x1b[38;2;{r_c};{g_c};{b_c}m"
+                    target_sgr = fg_hex(f"#{r_c:02X}{g_c:02X}{b_c:02X}")
 
             if target_sgr != cur_sgr:
                 if cur_sgr:
@@ -1868,7 +1995,7 @@ def render_appearance_bento_card(
                 v_ch,
             ),
             _pad_card_row(
-                f"  {sc}◆ l / a / r / n:{ANSI_RESET} {tc}Look mode · Animation · Rain · New theme{ANSI_RESET}",
+                f"  {sc}◆ l/a/w/r/n    :{ANSI_RESET} {tc}Look · Anim · Waves · Rain · New{ANSI_RESET}",
                 inner_w,
                 bc,
                 v_ch,

@@ -36,19 +36,23 @@ from tanukura_tui.themes import (
 )
 from tanukura_tui.ui import (
     DEFAULT_RAIN_INTENSITY,
+    DEFAULT_WAVE_COUNT,
     SHIPPO_RAIN_LEVELS,
     STATUS_GREEN,
     STATUS_GREY,
     STATUS_RED,
     STATUS_YELLOW,
+    WAVE_COUNT_ORDER,
     get_active_background_id,
     get_active_look_id,
     get_active_theme,
     get_rain_intensity,
+    get_wave_count,
     is_wave_animation_enabled,
     set_active_appearance,
     set_rain_intensity,
     set_wave_animation_enabled,
+    set_wave_count,
 )
 
 PAX_PLUGIN_ID = "tanukura_tui"
@@ -227,6 +231,7 @@ _SETTING_FIELDS: tuple[tuple[str, str, str, str], ...] = (
     ("theme", "Color Theme", "urushi-vermilion | kinpaku-gold | aizome-indigo | matcha-moss | yozakura-plum", DEFAULT_THEME_ID),
     ("background_style", "Wagara Background", "seigaiha | asanoha | shippo | kikko | kagome | muji", DEFAULT_BACKGROUND_ID),
     ("wave_animation", "Canvas Animation", "true | false", "true"),
+    ("wave_count", "Seigaiha Wave Rows", "1 | 2 | 3 | 4 (or 0 for off)", str(DEFAULT_WAVE_COUNT)),
     ("rain_intensity", "Shippō Rain Intensity", "mist | sprinkles | shower | storm | downpour", DEFAULT_RAIN_INTENSITY),
 )
 
@@ -242,6 +247,8 @@ def validate_pax_setting(key: str, raw: str) -> str | None:
         return None if val in WAGARA_BACKGROUNDS else f"Expected one of: {', '.join(WAGARA_BACKGROUNDS)}"
     if key == "wave_animation":
         return None if val in ("true", "false", "1", "0", "on", "off") else "Expected true or false"
+    if key == "wave_count":
+        return None if val in ("0", "1", "2", "3", "4", "off") else "Expected 1, 2, 3, 4 (or 0/off)"
     if key == "rain_intensity":
         return None if val in SHIPPO_RAIN_LEVELS else f"Expected one of: {', '.join(SHIPPO_RAIN_LEVELS)}"
     return f"Unknown setting: {key!r}"
@@ -266,6 +273,13 @@ def apply_pax_setting(key: str, raw: str, *, sync_host: bool = False) -> str:
         enabled = val in ("true", "1", "on")
         set_wave_animation_enabled(enabled)
         return f"Canvas animation {'enabled' if enabled else 'disabled'}."
+    if key == "wave_count":
+        if val in ("0", "off"):
+            set_wave_animation_enabled(False)
+            return "Canvas animation disabled."
+        cnt = set_wave_count(int(val))
+        set_wave_animation_enabled(True)
+        return f"Seigaiha wave rows set to {cnt} (random 0.5–8s intervals)."
     if key == "rain_intensity":
         set_rain_intensity(val)
         return f"Shippō rain intensity set to {SHIPPO_RAIN_LEVELS[val]['label']}."
@@ -308,6 +322,8 @@ class TanukuraTuiSettingsSource:
             return get_active_background_id()
         if key == "wave_animation":
             return "true" if is_wave_animation_enabled() else "false"
+        if key == "wave_count":
+            return str(get_wave_count())
         if key == "rain_intensity":
             return get_rain_intensity()
         return ""
@@ -337,6 +353,7 @@ def create_pax_plugin_class() -> type[Any]:
         theme: str = DEFAULT_THEME_ID
         background_style: str = DEFAULT_BACKGROUND_ID
         wave_animation: bool = True
+        wave_count: int = DEFAULT_WAVE_COUNT
         rain_intensity: str = DEFAULT_RAIN_INTENSITY
         apply_theme_to_pax_host: bool = False
 
@@ -348,6 +365,8 @@ def create_pax_plugin_class() -> type[Any]:
             thm = BUILTIN_THEMES.get(cfg.theme, BUILTIN_THEMES[DEFAULT_THEME_ID])
             set_active_appearance(thm, cfg.background_style, cfg.look_style)
             set_wave_animation_enabled(cfg.wave_animation)
+            if cfg.wave_count in WAVE_COUNT_ORDER:
+                set_wave_count(cfg.wave_count)
             if cfg.rain_intensity in SHIPPO_RAIN_LEVELS:
                 set_rain_intensity(cfg.rain_intensity)
             if cfg.apply_theme_to_pax_host:

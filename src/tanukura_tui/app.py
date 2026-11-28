@@ -10,6 +10,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
+from tanukura_tui.capabilities import (
+    TerminalCapabilities,
+    set_active_capabilities,
+)
+from tanukura_tui.dashboard import (
+    BentoDashboardRunner,
+    DashboardCursorState,
+    DashboardSpec,
+    DashboardView,
+    TileSpec,
+)
+from tanukura_tui.datasource import DataSource
 from tanukura_tui.engine import (
     BentoMenu,
     BentoMenuItem,
@@ -38,12 +50,14 @@ from tanukura_tui.ui import (
     ANSI_NORMAL_INTENSITY,
     ANSI_RESET,
     DEFAULT_RAIN_INTENSITY,
+    DEFAULT_WAVE_COUNT,
     RAIN_INTENSITY_ORDER,
     SHIPPO_RAIN_LEVELS,
     STATUS_GREEN,
     STATUS_RED,
     STATUS_YELLOW,
     TEXT_SECONDARY,
+    WAVE_COUNT_ORDER,
     _pad_card_row,
     compute_responsive_list_width,
     fg_hex,
@@ -56,6 +70,7 @@ from tanukura_tui.ui import (
     get_active_look_style,
     get_active_theme,
     get_rain_intensity,
+    get_wave_count,
     is_wave_animation_enabled,
     paint,
     render_appearance_bento_card,
@@ -65,6 +80,8 @@ from tanukura_tui.ui import (
     set_footer_version_text,
     set_rain_intensity,
     set_wave_animation_enabled,
+    set_wave_count,
+    strip_ansi,
     visual_cell_width,
 )
 from tanukura_tui.version import TANUKURA_TUI_FOOTER_LABEL
@@ -229,6 +246,10 @@ class ScreenContext:
         """Open the built-in LookStyle + Theme + Wagara + Rain Studio."""
         self._app.run_appearance_studio()
 
+    def confirm(self, title: str, prompt_text: str) -> bool:
+        """Run an inline LookStyle confirmation prompt (`True` if confirmed, `False` if cancelled)."""
+        return self._app.confirm_action(title, prompt_text)
+
 
 class TuiApp:
     """Standalone declarative TUI framework with LookStyles, Craft Themes, Wagara Shaders & Workflows."""
@@ -242,12 +263,14 @@ class TuiApp:
         theme: str = DEFAULT_THEME_ID,
         background: str = DEFAULT_BACKGROUND_ID,
         wave_animation: bool = True,
+        wave_count: int = DEFAULT_WAVE_COUNT,
         rain_intensity: str = DEFAULT_RAIN_INTENSITY,
         enable_appearance_studio: bool = True,
         footer_slots: Sequence[FooterSlot] | None = None,
         version_badge: str = TANUKURA_TUI_FOOTER_LABEL,
         config_path: Path | None = None,
         initial_state: dict[str, Any] | None = None,
+        capabilities: TerminalCapabilities | None = None,
         size: Callable[[], tuple[int, int]] | None = None,
         output: IO[str] | None = None,
         key_source: Callable[[], str] | None = None,
@@ -258,6 +281,15 @@ class TuiApp:
         self.config_path = config_path
         self.state: dict[str, Any] = dict(initial_state or {})
         self._screens: dict[str, tuple[str | None, Callable[[ScreenContext], Sequence[TuiSection]]]] = {}
+        self._dashboards: dict[
+            str,
+            tuple[
+                str | None,
+                tuple[DataSource[Any], ...],
+                Callable[[ScreenContext], DashboardSpec | Sequence[TileSpec]],
+            ],
+        ] = {}
+        self._dashboard_states: dict[str, DashboardCursorState] = {}
         self._root_screen: str | None = None
         self._stack: list[str] = []
         self._cursors: dict[str, tuple[int, list[int]]] = {}
@@ -267,6 +299,9 @@ class TuiApp:
         self._size = size
         self._output = output
         self._key_source = key_source
+
+        if capabilities is not None:
+            set_active_capabilities(capabilities)
 
         self._slot_tuples: tuple[tuple[str, str, str], ...] = (
             tuple((s.id, s.key, s.label) for s in footer_slots)
@@ -279,6 +314,8 @@ class TuiApp:
         if theme in BUILTIN_THEMES:
             set_active_appearance(BUILTIN_THEMES[theme], background, look_style)
         set_wave_animation_enabled(wave_animation)
+        if wave_count in WAVE_COUNT_ORDER:
+            set_wave_count(wave_count)
         if rain_intensity in SHIPPO_RAIN_LEVELS:
             set_rain_intensity(rain_intensity)
         self._load_persisted_appearance()
@@ -302,6 +339,8 @@ class TuiApp:
             set_active_appearance(thm, bg if bg in WAGARA_BACKGROUNDS else DEFAULT_BACKGROUND_ID)
             if isinstance(raw.get("wave_animation"), bool):
                 set_wave_animation_enabled(raw["wave_animation"])
+            if isinstance(raw.get("wave_count"), int) and raw["wave_count"] in WAVE_COUNT_ORDER:
+                set_wave_count(raw["wave_count"])
             if raw.get("rain_intensity") in SHIPPO_RAIN_LEVELS:
                 set_rain_intensity(str(raw["rain_intensity"]))
         except Exception:
@@ -315,6 +354,7 @@ class TuiApp:
             "theme": get_active_theme().id,
             "background_style": get_active_background_id(),
             "wave_animation": is_wave_animation_enabled(),
+            "wave_count": get_wave_count(),
             "rain_intensity": get_rain_intensity(),
             "custom_themes": {k: v.to_dict() for k, v in self._custom_themes.items()},
         }
@@ -340,6 +380,160 @@ class TuiApp:
             return fn
 
         return _register
+
+    def dashboard(
+        self,
+        name: str,
+        *,
+        title: str | None = None,
+        sources: Sequence[DataSource[Any]] = (),
+        root: bool = False,
+    ) -> Callable[
+        [Callable[[ScreenContext], DashboardSpec | Sequence[TileSpec]]],
+        Callable[[ScreenContext], DashboardSpec | Sequence[TileSpec]],
+    ]:
+        """Decorator registering a multi-tile Command Center Dashboard screen on this `TuiApp`."""
+
+        def _register(
+            fn: Callable[[ScreenContext], DashboardSpec | Sequence[TileSpec]],
+        ) -> Callable[[ScreenContext], DashboardSpec | Sequence[TileSpec]]:
+            self._dashboards[name] = (title, tuple(sources), fn)
+            if root or self._root_screen is None:
+                self._root_screen = name
+            return fn
+
+        return _register
+
+    def _coerce_dashboard_spec(
+        self,
+        raw: DashboardSpec | Sequence[TileSpec],
+        default_name: str,
+    ) -> DashboardSpec:
+        if isinstance(raw, DashboardSpec):
+            return raw
+        return DashboardSpec(views=(DashboardView(name=default_name, tiles=tuple(raw)),))
+
+    def confirm_action(self, title: str, prompt_text: str) -> bool:
+        """Show a compact Yes/No confirmation menu inside workflows."""
+        items = [
+            BentoMenuItem(format_icon_row_label("✓", STATUS_GREEN, "Confirm & Execute"), value="yes", description=prompt_text),
+            BentoMenuItem(format_icon_row_label("✗", STATUS_RED, "Cancel"), value="no", description="Return without changes"),
+        ]
+        cols = (self._size() if self._size else get_terminal_size())[0]
+        res = BentoMenu(
+            format_branded_heading(title, brand_glyph=self.brand_glyph),
+            items,
+            box_kanji="確認",
+            box_heading="CONFIRM",
+            footer_fn=lambda _it, el: format_fixed_footer_bar(
+                title,
+                {"move", "select", "back", "exit"},
+                elapsed_sec=el,
+                slots=self._slot_tuples,
+                brand_glyph=self.brand_glyph,
+            ),
+            list_width=compute_responsive_list_width(cols),
+            preview=lambda _it: TuiCard(
+                heading="CONFIRMATION",
+                title=title,
+                badge="SAFETY GATE",
+                subtitle=prompt_text,
+                footer_hint="Enter confirms · Esc cancels",
+            ).render(),
+            key_handlers={
+                "y": lambda _m, _it: BentoMenuResult(item=items[0]),
+                "n": lambda _m, _it: BentoMenuResult(cancelled=True),
+                "ctrl-q": lambda _m, _it: BentoMenuResult(item=BentoMenuItem("", value="__exit__")),
+            },
+            output=self._output,
+            key_source=self._key_source,
+            size=self._size,
+        ).run()
+        if res.item is not None and res.item.value == "__exit__":
+            self._exit_requested = True
+            return False
+        return bool(not res.cancelled and res.item is not None and res.item.value == "yes")
+
+    def render_snapshot(
+        self,
+        screen_name: str | None = None,
+        *,
+        cols: int = 140,
+        rows: int = 36,
+        plain: bool = False,
+        view_index: int = 0,
+    ) -> list[str]:
+        """Headlessly render a single `(cols, rows)` frame of any registered `@app.dashboard` or `@app.screen`."""
+        target = screen_name or self._root_screen
+        if target is None:
+            raise RuntimeError("No screens or dashboards registered on TuiApp.")
+        ctx = ScreenContext(self)
+
+        if target in self._dashboards:
+            d_title, d_sources, d_builder = self._dashboards[target]
+            spec = self._coerce_dashboard_spec(d_builder(ctx), d_title or self.title)
+            snap_state = DashboardCursorState(view_index=view_index)
+            runner = BentoDashboardRunner(
+                d_title or self.title,
+                spec,
+                screen_ctx=ctx,
+                extra_sources=d_sources,
+                brand_glyph=self.brand_glyph,
+                enable_appearance_studio=self.enable_appearance_studio,
+                state_holder=snap_state,
+                size=lambda: (cols, rows),
+            )
+            runner._scheduler.prime_all()
+            frame = runner.render_frame(cols=cols, rows=rows)
+            return [strip_ansi(ln) for ln in frame] if plain else frame
+
+        if target not in self._screens:
+            raise KeyError(f"Unknown screen or dashboard {target!r}.")
+
+        scr_title, builder = self._screens[target]
+        decl_sections = list(builder(ctx))
+        bento_secs: list[BentoSection] = []
+        item_lookup: list[list[TuiItem]] = []
+        for ds in decl_sections:
+            if not ds.items:
+                continue
+            t_list = list(ds.items)
+            item_lookup.append(t_list)
+            bento_secs.append(
+                BentoSection(
+                    ds.badge,
+                    ds.title,
+                    [
+                        BentoMenuItem(
+                            self._format_tui_item(ti),
+                            value=(len(item_lookup) - 1, idx_i),
+                            description=ti.description,
+                            disabled=ti.disabled,
+                        )
+                        for idx_i, ti in enumerate(t_list)
+                    ],
+                )
+            )
+        menu = BentoSectionMenu(
+            format_branded_heading(scr_title or self.title, brand_glyph=self.brand_glyph),
+            bento_secs,
+            footer_fn=lambda _it, s_i, el: format_fixed_footer_bar(
+                bento_secs[min(s_i, len(bento_secs) - 1)].heading.title() if bento_secs else target,
+                {"tab", "move", "select", "toggle", "exit"},
+                elapsed_sec=el,
+                slots=self._slot_tuples,
+                brand_glyph=self.brand_glyph,
+            ),
+            list_width=compute_responsive_list_width(cols),
+            preview=lambda bm_it, _si: (
+                self._resolve_preview(item_lookup[bm_it.value[0]][bm_it.value[1]])
+                if isinstance(bm_it.value, tuple) and len(bm_it.value) == 2
+                else ""
+            ),
+            size=lambda: (cols, rows),
+        )
+        frame = menu._frame()
+        return [strip_ansi(ln) for ln in frame] if plain else frame
 
     def appearance_studio_item(self, label: str = "Appearance, Look & Wagara Studio") -> TuiItem:
         """Drop-in `TuiItem` that opens the LookStyle + Theme + Wagara + Rain Studio."""
@@ -512,7 +706,7 @@ class TuiApp:
     def run_appearance_studio(self) -> None:
         """Interactive 3-Section Studio for LookStyles (`bento`/`urushi`/`wagara`/`shoji`), Themes & Wagara."""
         sec_idx = 0
-        cursors = [0, 0, 2]
+        cursors = [0, 0, 3]
         notice = ""
 
         while not self._exit_requested:
@@ -520,6 +714,7 @@ class TuiApp:
             act_thm = get_active_theme()
             act_bg = WAGARA_BACKGROUNDS[get_active_background_id()]
             anim_on = is_wave_animation_enabled()
+            wave_cnt = get_wave_count()
             rain_id = get_rain_intensity()
             rain_meta = SHIPPO_RAIN_LEVELS[rain_id]
 
@@ -540,11 +735,17 @@ class TuiApp:
                 )
                 for t in all_themes
             ]
+            wave_lbl = f"{wave_cnt} {'row' if wave_cnt == 1 else 'rows'}{' (Default)' if wave_cnt == DEFAULT_WAVE_COUNT else ''}" if anim_on else f"{wave_cnt} rows (muted)"
             bg_rows: list[BentoMenuItem] = [
                 BentoMenuItem(
                     format_cartridge_row_label("波動 Wagara Canvas Animation", "ok" if anim_on else "off", brand_glyph=""),
                     value=("anim", ""),
                     description="Toggle procedural shader motion ('a')",
+                ),
+                BentoMenuItem(
+                    format_icon_row_label("≈", act_thm.focus, f"波数 Seigaiha Wave Rows: {wave_lbl}"),
+                    value=("waves", ""),
+                    description="Cycle 1 → 2 [Default] → 3 → 4 random rows @ 0.5–8s ('w')",
                 ),
                 BentoMenuItem(
                     format_icon_row_label("◈", STATUS_RED if rain_id == "downpour" else act_thm.focus, f"雨量 Shippō Rain: {rain_meta['kanji']} {rain_meta['label']}"),
@@ -564,7 +765,7 @@ class TuiApp:
             sections = [
                 BentoSection("様式", "LOOK & FRAME STYLES (Bento · Urushi · Wagara · Shōji)", look_rows),
                 BentoSection("色彩", "COLOR THEMES (5 Craft Palettes)", theme_rows),
-                BentoSection("和柄", "WAGARA SHADERS & MOTION ('a' anim · 'r' rain)", bg_rows),
+                BentoSection("和柄", "WAGARA SHADERS & MOTION ('a' anim · 'w' waves · 'r' rain)", bg_rows),
             ]
             t_map = {t.id: t for t in all_themes}
             cols = (self._size() if self._size else get_terminal_size())[0]
@@ -582,7 +783,7 @@ class TuiApp:
                 _cw: int = cw,
             ) -> str:
                 v = it.value
-                if isinstance(v, tuple) and len(v) == 2 and v[0] in ("space", "l_key", "a_key", "r_key", "__exit__"):
+                if isinstance(v, tuple) and len(v) == 2 and v[0] in ("space", "l_key", "a_key", "w_key", "r_key", "__exit__"):
                     v = v[1]
                 k, arg = v if isinstance(v, tuple) and len(v) == 2 else ("", "")
                 l_spec = LOOK_STYLES.get(arg, _al) if k == "look" else _al
@@ -618,6 +819,7 @@ class TuiApp:
                     " ": lambda _m, it: BentoMenuResult(item=BentoMenuItem("", value=("space", it.value))),
                     "l": lambda _m, it: BentoMenuResult(item=BentoMenuItem("", value=("l_key", it.value))),
                     "a": lambda _m, it: BentoMenuResult(item=BentoMenuItem("", value=("a_key", it.value))),
+                    "w": lambda _m, it: BentoMenuResult(item=BentoMenuItem("", value=("w_key", it.value))),
                     "r": lambda _m, it: BentoMenuResult(item=BentoMenuItem("", value=("r_key", it.value))),
                     "q": lambda _m, _it: BentoMenuResult(cancelled=True),
                     "ctrl-q": lambda _m, _it: BentoMenuResult(item=BentoMenuItem("", value=("__exit__", ""))),
@@ -633,7 +835,7 @@ class TuiApp:
             if res.cancelled or res.item is None:
                 return
             raw = res.item.value
-            act, target = (raw[0], raw[1]) if (isinstance(raw, tuple) and len(raw) == 2 and raw[0] in ("space", "l_key", "a_key", "r_key", "__exit__")) else ("enter", raw)
+            act, target = (raw[0], raw[1]) if (isinstance(raw, tuple) and len(raw) == 2 and raw[0] in ("space", "l_key", "a_key", "w_key", "r_key", "__exit__")) else ("enter", raw)
             if act == "__exit__":
                 self._exit_requested = True
                 return
@@ -644,6 +846,12 @@ class TuiApp:
             elif act == "a_key" or target == ("anim", ""):
                 set_wave_animation_enabled(not anim_on)
                 notice = f"Wagara Animation -> {'ON' if not anim_on else 'OFF'}"
+            elif act == "w_key" or target == ("waves", ""):
+                nxt_w = WAVE_COUNT_ORDER[(WAVE_COUNT_ORDER.index(wave_cnt) + 1) % len(WAVE_COUNT_ORDER)]
+                set_wave_count(nxt_w)
+                if not anim_on:
+                    set_wave_animation_enabled(True)
+                notice = f"Seigaiha Wave Rows -> {nxt_w} (random 0.5–8s intervals)"
             elif act == "r_key" or target == ("rain", ""):
                 nxt_r = RAIN_INTENSITY_ORDER[(RAIN_INTENSITY_ORDER.index(rain_id) + 1) % len(RAIN_INTENSITY_ORDER)]
                 set_rain_intensity(nxt_r)
@@ -660,9 +868,9 @@ class TuiApp:
             self._save_persisted_appearance()
 
     def run(self, *, use_terminal_session: bool | None = None) -> dict[str, Any]:
-        """Run the declarative workflow event loop until the user exits; returns `app.state`."""
-        if not self._screens or self._root_screen is None:
-            raise RuntimeError("No screens registered on TuiApp. Use `@app.screen('main')` first.")
+        """Run the declarative workflow & dashboard event loop until the user exits; returns `app.state`."""
+        if (not self._screens and not self._dashboards) or self._root_screen is None:
+            raise RuntimeError("No screens or dashboards registered on TuiApp. Use `@app.screen` or `@app.dashboard` first.")
         self._stack = [self._root_screen]
         self._exit_requested = False
         ctx = ScreenContext(self)
@@ -672,6 +880,41 @@ class TuiApp:
         def _loop() -> None:
             while self._stack and not self._exit_requested:
                 cur_name = self._stack[-1]
+
+                if cur_name in self._dashboards:
+                    d_title, d_sources, d_builder = self._dashboards[cur_name]
+                    spec = self._coerce_dashboard_spec(d_builder(ctx), d_title or self.title)
+                    d_state = self._dashboard_states.setdefault(cur_name, DashboardCursorState())
+                    stack_depth_before = len(self._stack)
+                    runner = BentoDashboardRunner(
+                        d_title or self.title,
+                        spec,
+                        screen_ctx=ctx,
+                        extra_sources=d_sources,
+                        brand_glyph=self.brand_glyph,
+                        enable_appearance_studio=self.enable_appearance_studio,
+                        can_go_back=(len(self._stack) > 1),
+                        on_open_studio=self.run_appearance_studio,
+                        should_yield=lambda _n=cur_name, _d=stack_depth_before: (
+                            self._exit_requested
+                            or not self._stack
+                            or self._stack[-1] != _n
+                            or len(self._stack) != _d
+                        ),
+                        state_holder=d_state,
+                        output=self._output,
+                        key_source=self._key_source,
+                        size=self._size,
+                        clock=time.monotonic,
+                    )
+                    reason = runner.run()
+                    if reason == "exit":
+                        self._exit_requested = True
+                        break
+                    if reason == "back":
+                        ctx.pop()
+                    continue
+
                 scr_title, builder = self._screens[cur_name]
                 decl_sections = list(builder(ctx))
                 bento_secs: list[BentoSection] = []
