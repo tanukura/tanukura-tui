@@ -521,6 +521,12 @@ class TimeSeriesTile(DashboardWidget):
         )
 
 
+def _pad_cells(text: str, width: int) -> str:
+    """`text` cut or space-padded to exactly `width` cells."""
+    cut = slice_visual_cells(text, 0, width)
+    return cut + " " * max(0, width - visual_cell_width(cut))
+
+
 @dataclass(frozen=True)
 class GaugeItem:
     """Single resource/budget meter inside a `GaugeTile`."""
@@ -531,6 +537,7 @@ class GaugeItem:
     unit: str = "%"
     warn_ratio: float = 0.75
     crit_ratio: float = 0.90
+    group: str = ""  # consecutive items with the same group sit under one heading
 
 
 class GaugeTile(DashboardWidget):
@@ -544,10 +551,12 @@ class GaugeTile(DashboardWidget):
         kanji: str = "容量",
         focusable: bool = False,
         actions: Sequence[DashboardAction] = (),
+        row_gap: int = 0,
     ) -> None:
         self.title = title
         self.kanji = kanji
         self._gauges = gauges
+        self.row_gap = max(0, int(row_gap))  # blank rows between bars, dropped when room is short
         self._actions = tuple(actions)
         self.focusable = bool(focusable or self._actions)
 
@@ -578,11 +587,13 @@ class GaugeTile(DashboardWidget):
         inner_h = max(1, height - 2)
         worst: TileSeverity = "normal"
 
-        rows: list[str] = []
+        blocks: list[list[str]] = []
         label_w = min(16, max((visual_cell_width(g.label) for g in items), default=8))
         use_two_line = inner_h >= len(items) * 2 and inner_w < 44
 
         for g in items:
+            rows: list[str] = []
+            blocks.append(rows)
             denom = g.maximum if g.maximum > 0 else 1.0
             ratio = max(0.0, g.current / denom)
             if ratio >= g.crit_ratio:
@@ -615,6 +626,7 @@ class GaugeTile(DashboardWidget):
                     f" {fg_hex(thm.cream)}{lbl_padded}{ANSI_RESET} {bar} {fg_hex(TEXT_SECONDARY)}{val_str}{ANSI_RESET}"
                 )
 
+        rows = self._stack(items, blocks, inner_h, thm)
         sev, snap_tag = _merge_snapshot_severity(worst, snap)
         badge = snap_tag or (f"{len(items)} meters" if items else "")
         return render_dashboard_tile_box(
@@ -628,6 +640,27 @@ class GaugeTile(DashboardWidget):
             severity=sev,
             zoomed=zoomed,
         )
+
+
+    def _stack(self, items: Sequence[GaugeItem], blocks: Sequence[list[str]], room: int, thm: Any) -> list[str]:
+        """Bars with group headings and `row_gap` between them; gaps, then headings, go first when short."""
+        headed = any(g.group for g in items)
+        tries = [(self.row_gap, headed)] + ([(0, headed)] if self.row_gap else []) + ([(0, False)] if headed else [])
+        rows: list[str] = []
+        for gap, heads in tries:
+            rows, prev = [], None
+            for g, block in zip(items, blocks):
+                if heads and g.group != prev:
+                    if rows:
+                        rows.extend([""] * max(1, gap))
+                    rows.append(f" {fg_hex(thm.focus)}{ANSI_BOLD}{g.group}{ANSI_RESET}")
+                elif rows:
+                    rows.extend([""] * gap)
+                rows.extend(block)
+                prev = g.group
+            if len(rows) <= room:
+                break
+        return rows
 
 
 # ---------------------------------------------------------------------------
@@ -740,6 +773,15 @@ class DataTableTile(DashboardWidget):
             for idx, col in enumerate(self.columns):
                 if col.flex > 0:
                     widths[idx] += (extra * col.flex) // total_flex
+        elif total_base > avail and total_flex > 0:
+            # Too narrow: flex columns give their width back first (never below 4), so the
+            # fixed ones on the right (a TEMP or STATUS column) are not the ones that get cut.
+            over = total_base - avail
+            for idx, col in enumerate(self.columns):
+                if col.flex > 0 and over > 0:
+                    give = min(over, widths[idx] - 4)
+                    widths[idx] -= give
+                    over -= give
         return widths
 
     def render_tile(
@@ -1032,6 +1074,9 @@ class LogStreamTile(DashboardWidget):
         sev, snap_tag = _merge_snapshot_severity(base_sev, snap)
 
         rows: list[str] = []
+        shown = filtered[start : start + inner_h]
+        ts_w = max((visual_cell_width(e.timestamp) for e in shown), default=0)
+        src_w = min(14, max((visual_cell_width(e.source) + 2 for e in shown if e.source), default=0))
         if not filtered:
             rows.append(f"  {fg_hex(STATUS_GREY)}(no matching events){ANSI_RESET}")
         else:
@@ -1049,8 +1094,9 @@ class LogStreamTile(DashboardWidget):
                     lvl_col = thm.focus
 
                 ptr = f"{fg_hex(thm.focus)}{ANSI_BOLD}{look.pointer.strip()} " if is_sel else "  "
-                ts_part = f"{fg_hex(STATUS_GREY)}{ent.timestamp} " if ent.timestamp else ""
-                src_part = f"{fg_hex(thm.secondary)}[{ent.source}] " if ent.source else ""
+                # Fixed, left-aligned columns: time · level · [tag] · details line up row to row.
+                ts_part = f"{fg_hex(STATUS_GREY)}{_pad_cells(ent.timestamp, ts_w)} " if ts_w else ""
+                src_part = f"{fg_hex(thm.secondary)}{_pad_cells(f'[{ent.source}]' if ent.source else '', src_w)} " if src_w else ""
                 msg_col = thm.cream if is_sel else TEXT_SECONDARY
                 msg_w = ANSI_BOLD if is_sel else ""
                 line = (

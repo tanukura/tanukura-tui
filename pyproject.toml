@@ -14,7 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 pax = [
-    "pydantic-ai-pax",
+    "pydantic-ai-pax>=0.75.0",
 ]
 dev = [
     "pytest>=8.3.0",
@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 tanukura-tui = "tanukura_tui.demo:main"
+tanukura-tensor-addon = "tanukura_tui.tensor_addon:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tanukura_tui"]

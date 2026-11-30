@@ -213,6 +213,34 @@ BUILTIN_THEMES: dict[str, BentoTheme] = {
 }
 
 
+#: Non-protected theme presets: selectable like a builtin, but outside the five protected craft
+#: palettes, so they can be overridden or dropped without tripping the builtin guard.
+PRESET_THEMES: dict[str, BentoTheme] = {
+    "sumi-e": BentoTheme(
+        id="sumi-e",
+        name="Sumi-e Ink Wash",
+        kanji="墨絵",
+        subtitle="Pine-Soot Sumi Ink, Washi Paper & Vermilion Seal",
+        lore=(
+            "Monochrome Zen brushwork: pine-soot sumi ink washes graded across washi "
+            "paper, with a single vermilion hanko seal as the only chromatic accent."
+        ),
+        primary="#E5E7EB",
+        cream="#F5F2EA",
+        secondary="#9CA3AF",
+        focus="#D4D4D8",
+        action="#DC2626",
+        canvas_grey="#222226",
+        canvas_mid="#17171A",
+        canvas_near_black="#0E0E10",
+        builtin=False,
+    ),
+}
+
+#: Every theme resolvable by id: the five protected builtins plus the preset gallery.
+THEME_PRESETS: dict[str, BentoTheme] = {**BUILTIN_THEMES, **PRESET_THEMES}
+
+
 def build_custom_theme_from_dict(theme_id: str, raw: dict[str, Any]) -> BentoTheme:
     """Hydrate and sanitize a user-defined custom theme dictionary."""
     base = BUILTIN_THEMES[DEFAULT_THEME_ID]

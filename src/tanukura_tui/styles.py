@@ -160,3 +160,13 @@ LOOK_STYLES: dict[str, LookStyleSpec] = {
 }
 
 LOOK_STYLE_ORDER: tuple[str, ...] = ("bento", "urushi", "wagara", "shoji")
+
+#: Accepted `look_style` spellings that resolve to a canonical look style. `seigaiha` (wave pattern)
+#: is a traditional pattern, so it rides the `wagara` rule set rather than introducing a fifth style.
+LOOK_STYLE_ALIASES: dict[str, str] = {"seigaiha": "wagara"}
+
+
+def resolve_look_style(value: str) -> str:
+    """Canonicalise a `look_style` value (aliases included); returns the input when unknown."""
+    val = value.strip().lower()
+    return LOOK_STYLE_ALIASES.get(val, val)

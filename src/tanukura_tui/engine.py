@@ -32,12 +32,14 @@ from tanukura_tui.ui import (
     STATUS_GREY,
     TEXT_SECONDARY,
     apply_canvas_circle_pattern,
+    char_cell_width,
     compose_sticky_footer_row,
     compute_pane_gutter,
     fg_hex,
     get_active_look_style,
     get_active_theme,
     get_wave_animator,
+    pane_divider,
     render_horizontal_red_rule,
     render_section_container_box,
     strip_ansi,
@@ -82,7 +84,11 @@ REVERSE_OFF = "\x1b[27m"
 
 COLLAPSE_PREVIEW_BELOW = 76
 DEFAULT_POLL_S = 0.08
-ANIM_POLL_S = 0.052
+"""Idle key poll: long enough to stay off the CPU while nothing is moving."""
+ANIM_POLL_S = 0.012
+"""Key-poll slice while the Wagara canvas is live, so frames land on the clock instead of after a full poll."""
+ANIM_FRAME_S = 1.0 / 30.0
+"""Wall-clock cadence of live canvas frames; the sweep runs real-time whether or not anyone is typing."""
 
 
 class Key:
@@ -102,6 +108,9 @@ class Key:
     END = "end"
     PAGE_UP = "page-up"
     PAGE_DOWN = "page-down"
+    SCROLL_UP = "scroll-up"
+    SCROLL_DOWN = "scroll-down"
+    MOUSE = "mouse"
 
 
 _ESC_SEQS: dict[str, str] = {
@@ -151,9 +160,46 @@ def _win_is_shift_held() -> bool:
         return False
 
 
+MOUSE_ON = "\x1b[?1000h\x1b[?1006h"
+"""Normal tracking + SGR coordinates, so wheel events arrive as `\\x1b[<64;x;yM`."""
+MOUSE_OFF = "\x1b[?1006l\x1b[?1000l"
+
+_SGR_MOUSE = re.compile(r"\[<(\d+);(\d+);(\d+)[Mm]")
+_WHEEL_KEYS = {64: Key.SCROLL_UP, 65: Key.SCROLL_DOWN, 66: "scroll-left", 67: "scroll-right"}
+
+
+def _read_mouse_tail(fd: int, tail: str) -> str:
+    """Finish an SGR mouse report, whose `M`/`m` terminator lands past the first read."""
+    deadline = time.monotonic() + 0.02
+    extra = ""
+    while not (tail + extra).endswith(("M", "m")) and len(tail + extra) < 24:
+        if time.monotonic() >= deadline:
+            break
+        ready, _, _ = _select.select([fd], [], [], 0.005)
+        if not ready:
+            break
+        chunk = os.read(fd, 8).decode("utf-8", errors="replace")
+        if not chunk:
+            break
+        extra += chunk
+    return extra
+
+
+def _mouse_key(tail: str) -> str | None:
+    """Decode a mouse report into a wheel key, or `Key.MOUSE` for clicks and drags."""
+    match = _SGR_MOUSE.match(tail)
+    if match:
+        return _WHEEL_KEYS.get(int(match.group(1)) & 0b11000111, Key.MOUSE)
+    if tail.startswith("[M") and len(tail) >= 5:
+        return _WHEEL_KEYS.get(ord(tail[2]) - 32, Key.MOUSE)
+    return None
+
+
 def parse_key_char(ch: str, escape_tail: str = "") -> str | None:
     """Translate raw char (+ optional escape sequence tail) into a normalized key token."""
     if ch == "\x1b":
+        if escape_tail.startswith(("[<", "[M")):
+            return _mouse_key(escape_tail)
         return Key.ESCAPE if not escape_tail else _ESC_SEQS.get(escape_tail)
     if ch in ("\r", "\n"):
         return Key.ENTER
@@ -194,9 +240,10 @@ def read_key(timeout: float = DEFAULT_POLL_S) -> str:
                 if wch == "\t" and _win_is_shift_held():
                     return Key.SHIFT_TAB
                 return parse_key_char(wch) or ""
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return ""
-            time.sleep(0.01)
+            time.sleep(remaining if remaining < 0.01 else 0.01)
 
     if _HAS_SELECT:
         try:
@@ -211,6 +258,8 @@ def read_key(timeout: float = DEFAULT_POLL_S) -> str:
             if ch == "\x1b":
                 r2, _, _ = _select.select([fd], [], [], 0.02)
                 tail = os.read(fd, 8).decode("utf-8", errors="replace") if r2 else ""
+                if tail.startswith("[<"):
+                    tail += _read_mouse_tail(fd, tail)
                 return parse_key_char("\x1b", tail) or ""
             return parse_key_char(ch) or ""
         except Exception:
@@ -221,6 +270,89 @@ def read_key(timeout: float = DEFAULT_POLL_S) -> str:
 def get_terminal_size(fallback: tuple[int, int] = (120, 30)) -> tuple[int, int]:
     sz = shutil.get_terminal_size(fallback=fallback)
     return sz.columns, sz.lines
+
+
+class KeyPoller:
+    """Read one key: a host-supplied source verbatim, or the terminal with a caller-chosen timeout.
+
+    `pydantic-ai-pax` hands us its own key source, which ignores timeouts, so we must never assume
+    a `poll()` call blocked for the budget we asked for.
+    """
+
+    def __init__(self, source: Callable[[], str] | None = None) -> None:
+        self._source = source
+
+    @property
+    def is_custom(self) -> bool:
+        """True when the host owns the keyboard, so `poll()` may return instantly."""
+        return self._source is not None
+
+    def poll(self, timeout: float) -> str:
+        if self._source is not None:
+            return self._source()
+        return read_key(timeout=max(0.0, timeout))
+
+
+class LiveFramePacer:
+    """Wall-clock cadence for live Wagara frames, so canvas speed never depends on key polling.
+
+    A loop that blocks a whole poll window before painting advances at `poll + render`, which makes
+    the canvas crawl the moment nobody is typing. Pacing frames on the clock keeps the sweep real-time.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._next_frame_ts = clock()
+
+    def poll_timeout(self, *, animating: bool) -> float:
+        """How long a key read may block: up to the next frame while live, else the idle poll."""
+        if not animating:
+            return DEFAULT_POLL_S
+        remaining = self._next_frame_ts - self._clock()
+        return max(ANIM_POLL_S, min(ANIM_FRAME_S, remaining))
+
+    def frame_due(self) -> bool:
+        """True when a live frame is due, scheduling the following one when it is."""
+        now = self._clock()
+        if now < self._next_frame_ts:
+            return False
+        self._next_frame_ts = now + ANIM_FRAME_S
+        return True
+
+
+def wait_for_key(
+    poller: KeyPoller,
+    *,
+    clock: Callable[[], float],
+    size: Callable[[], tuple[int, int]],
+    footer: Callable[[], str],
+    repaint: Callable[[], None],
+    reset_frame: Callable[[], None],
+    pacer: LiveFramePacer,
+) -> str:
+    """Block until a key arrives, repainting on resize, footer marquee ticks & live Wagara frames.
+
+    Every widget loop shares this, so the canvas cadence is identical in menus, pagers and text input.
+    """
+    last_size = size()
+    last_footer = footer()
+    while True:
+        animating = get_wave_animator().needs_live_repaint(clock())
+        key = poller.poll(pacer.poll_timeout(animating=animating))
+        if key:
+            return key
+        cur_size = size()
+        if cur_size != last_size:
+            reset_frame()
+        cur_footer = footer()
+        animating = get_wave_animator().needs_live_repaint(clock())
+        if cur_size != last_size or cur_footer != last_footer or (animating and pacer.frame_due()):
+            last_size = cur_size
+            last_footer = cur_footer
+            repaint()
+        elif poller.is_custom:
+            # A host key source returns at once; yield so an idle loop is not a busy spin.
+            time.sleep(ANIM_POLL_S)
 
 
 _ANSI_SPLIT_RE = re.compile(r"(\x1b\[[0-9;?]*[a-zA-Z])")
@@ -249,7 +381,7 @@ def truncate_ansi_cells(line: str, max_cells: int) -> str:
         acc: list[str] = []
         acc_w = 0
         for ch in part:
-            cw = visual_cell_width(ch)
+            cw = char_cell_width(ch)
             if acc_w + cw > rem:
                 done = True
                 break
@@ -347,11 +479,9 @@ def join_two_columns(
     gutter: int | None = None,
 ) -> tuple[list[str], int]:
     """Join left pane and right preview pane with symmetric `gutter` margins around the LookStyle divider."""
-    thm = get_active_theme()
-    look = get_active_look_style()
     g = compute_pane_gutter(total_width) if gutter is None else max(1, gutter)
     divider_col = left_width + g
-    divider = f"{' ' * g}{fg_hex(thm.primary)}{look.rule_divider}{ANSI_RESET}{' ' * g}"
+    divider = pane_divider(total_width, gutter=g)
     right_width = max(0, total_width - divider_col - 1 - g)
     total_rows = max(len(left), len(right), body_height or 0)
     merged: list[str] = []
@@ -373,18 +503,25 @@ def compose_framed_screen(
     divider_col: int | None = None,
     protected_rects: Sequence[tuple[int, int, int, int]] | None = None,
     now_ts: float | None = None,
+    footer_lines: Sequence[str] = (),
 ) -> list[str]:
-    """Assemble the framed screen using the active LookStyle, Theme, Wagara background & sticky version footer."""
+    """Assemble the framed screen using the active LookStyle, Theme, Wagara background & sticky version footer.
+
+    `footer_lines` are extra rows drawn between the bottom rule and the sticky footer,
+    top-first: the chat screen puts its spinner line there, so the conversation ends
+    exactly where the footer begins.
+    """
     thm = get_active_theme()
     look = get_active_look_style()
     header_row = truncate_ansi_cells(_style_header_title(title), usable_cols)
     footer_row = truncate_ansi_cells(compose_sticky_footer_row(footer, usable_cols), usable_cols)
+    extra_footer = [truncate_ansi_cells(line, usable_cols) for line in footer_lines]
 
     if rows_avail < 5:
-        raw = [header_row, *list(body_lines), footer_row]
+        raw = [header_row, *list(body_lines), *extra_footer, footer_row]
         return [truncate_ansi_cells(ln, usable_cols) for ln in raw[: max(1, rows_avail)]]
 
-    body_height = rows_avail - 4
+    body_height = max(0, rows_avail - 4 - len(extra_footer))
     padded_body = list(body_lines[:body_height])
     if len(padded_body) < body_height:
         if divider_col is not None and 0 <= divider_col < usable_cols:
@@ -404,7 +541,7 @@ def compose_framed_screen(
     top_rule = render_horizontal_red_rule(usable_cols, junction_col=divider_col, is_bottom=False)
     bot_rule = render_horizontal_red_rule(usable_cols, junction_col=divider_col, is_bottom=True)
 
-    frame = [header_row, top_rule, *textured_body, bot_rule, footer_row]
+    frame = [header_row, top_rule, *textured_body, bot_rule, *extra_footer, footer_row]
     return [truncate_ansi_cells(ln, usable_cols) for ln in frame]
 
 
@@ -523,8 +660,12 @@ def _restore_win_vt_modes(saved: tuple[tuple[int, int], tuple[int, int]] | None)
 
 
 @contextlib.contextmanager
-def bento_terminal_session(output: IO[str] | None = None) -> Iterator[None]:
-    """Reentrant alternate-screen + raw-mode session with crash-safe `atexit` & signal restoration."""
+def bento_terminal_session(output: IO[str] | None = None, *, mouse: bool = False) -> Iterator[None]:
+    """Reentrant alternate-screen + raw-mode session with crash-safe `atexit` & signal restoration.
+
+    `mouse=True` also turns on SGR mouse tracking, so `read_key` reports wheel events as
+    `scroll-up` / `scroll-down`; tracking is turned off again on exit.
+    """
     global _session_depth, _saved_termios, _saved_win_modes, _active_session_stream, _atexit_registered
     stream = output if output is not None else sys.stdout
     prev_sigterm: Any = None
@@ -556,7 +697,7 @@ def bento_terminal_session(output: IO[str] | None = None) -> Iterator[None]:
                     signal.signal(signal.SIGTERM, _on_sigterm)
                     installed_sigterm = True
             with contextlib.suppress(Exception):
-                stream.write(ALT_SCREEN_ON + CLEAR_SCREEN + CURSOR_HOME + CURSOR_HIDE)
+                stream.write(ALT_SCREEN_ON + CLEAR_SCREEN + CURSOR_HOME + CURSOR_HIDE + (MOUSE_ON if mouse else ""))
                 stream.flush()
     try:
         yield
@@ -574,7 +715,7 @@ def bento_terminal_session(output: IO[str] | None = None) -> Iterator[None]:
                         _termios.tcsetattr(sys.stdin.fileno(), _termios.TCSADRAIN, _saved_termios)
                     _saved_termios = None
                 with contextlib.suppress(Exception):
-                    stream.write(SYNC_OUTPUT_OFF + CURSOR_SHOW + ALT_SCREEN_OFF)
+                    stream.write(SYNC_OUTPUT_OFF + CURSOR_SHOW + (MOUSE_OFF if mouse else "") + ALT_SCREEN_OFF)
                     stream.flush()
                 _active_session_stream = None
 
@@ -674,14 +815,10 @@ class BentoSectionMenu:
         self._preview = preview
         self._key_handlers = dict(key_handlers or {})
         self._output = output if output is not None else sys.stdout
-        self._custom_key_source = key_source is not None
-        self._read_key = key_source or (
-            lambda: read_key(
-                timeout=ANIM_POLL_S if get_wave_animator().needs_live_repaint(self._clock()) else DEFAULT_POLL_S
-            )
-        )
+        self._poller = KeyPoller(key_source)
         self._size = size or get_terminal_size
         self._clock = clock
+        self._pacer = LiveFramePacer(clock)
 
         num_sec = max(1, len(self._sections))
         self._sec_idx = max(0, min(initial_section, num_sec - 1))
@@ -883,21 +1020,15 @@ class BentoSectionMenu:
         self._differ.write_frame(self._output, self._frame())
 
     def _wait_key(self) -> str:
-        last_size = self._size()
-        last_footer = self._compute_footer()
-        while True:
-            k = self._read_key()
-            if k:
-                return k
-            cur_size = self._size()
-            if cur_size != last_size:
-                self._differ.reset()
-            cur_footer = self._compute_footer()
-            anim_tick = get_wave_animator().needs_live_repaint(self._clock())
-            if cur_size != last_size or cur_footer != last_footer or anim_tick:
-                last_size = cur_size
-                last_footer = cur_footer
-                self._paint()
+        return wait_for_key(
+            self._poller,
+            clock=self._clock,
+            size=self._size,
+            footer=self._compute_footer,
+            repaint=self._paint,
+            reset_frame=self._differ.reset,
+            pacer=self._pacer,
+        )
 
     def run(self) -> BentoMenuResult:
         self._differ.reset()
@@ -998,14 +1129,10 @@ class BentoMenu:
         self._preview = preview
         self._key_handlers = dict(key_handlers or {})
         self._output = output if output is not None else sys.stdout
-        self._custom_key_source = key_source is not None
-        self._read_key = key_source or (
-            lambda: read_key(
-                timeout=ANIM_POLL_S if get_wave_animator().needs_live_repaint(self._clock()) else DEFAULT_POLL_S
-            )
-        )
+        self._poller = KeyPoller(key_source)
         self._size = size or get_terminal_size
         self._clock = clock
+        self._pacer = LiveFramePacer(clock)
         self._cursor = max(0, min(initial_index, max(len(self._items) - 1, 0)))
         self._right_scroll = 0
         self._max_right_scroll = 0
@@ -1153,21 +1280,15 @@ class BentoMenu:
         self._differ.write_frame(self._output, self._frame())
 
     def _wait_key(self) -> str:
-        last_size = self._size()
-        last_footer = self._compute_footer()
-        while True:
-            k = self._read_key()
-            if k:
-                return k
-            cur_size = self._size()
-            if cur_size != last_size:
-                self._differ.reset()
-            cur_footer = self._compute_footer()
-            anim_tick = get_wave_animator().needs_live_repaint(self._clock())
-            if cur_size != last_size or cur_footer != last_footer or anim_tick:
-                last_size = cur_size
-                last_footer = cur_footer
-                self._paint()
+        return wait_for_key(
+            self._poller,
+            clock=self._clock,
+            size=self._size,
+            footer=self._compute_footer,
+            repaint=self._paint,
+            reset_frame=self._differ.reset,
+            pacer=self._pacer,
+        )
 
     def run(self) -> BentoMenuResult:
         self._differ.reset()
@@ -1245,14 +1366,10 @@ class BentoPager:
         self._footer_fn = footer_fn
         self._key_handlers = dict(key_handlers or {})
         self._output = output if output is not None else sys.stdout
-        self._custom_key_source = key_source is not None
-        self._read_key = key_source or (
-            lambda: read_key(
-                timeout=ANIM_POLL_S if get_wave_animator().needs_live_repaint(self._clock()) else DEFAULT_POLL_S
-            )
-        )
+        self._poller = KeyPoller(key_source)
         self._size = size or get_terminal_size
         self._clock = clock
+        self._pacer = LiveFramePacer(clock)
         self._epoch = self._clock()
         self._top = 0
         self._differ = FrameDiffer()
@@ -1308,21 +1425,15 @@ class BentoPager:
         self._differ.write_frame(self._output, self._frame())
 
     def _wait_key(self) -> str:
-        last_size = self._size()
-        last_footer = self._footer()
-        while True:
-            k = self._read_key()
-            if k:
-                return k
-            cur_size = self._size()
-            if cur_size != last_size:
-                self._differ.reset()
-            cur_footer = self._footer()
-            anim_tick = get_wave_animator().needs_live_repaint(self._clock())
-            if cur_size != last_size or cur_footer != last_footer or anim_tick:
-                last_size = cur_size
-                last_footer = cur_footer
-                self._paint()
+        return wait_for_key(
+            self._poller,
+            clock=self._clock,
+            size=self._size,
+            footer=self._footer,
+            repaint=self._paint,
+            reset_frame=self._differ.reset,
+            pacer=self._pacer,
+        )
 
     def run(self) -> BentoPagerResult:
         self._differ.reset()
@@ -1379,14 +1490,10 @@ class BentoTextInput:
         self._placeholder = placeholder
         self._key_handlers = dict(key_handlers or {})
         self._output = output if output is not None else sys.stdout
-        self._custom_key_source = key_source is not None
-        self._read_key = key_source or (
-            lambda: read_key(
-                timeout=ANIM_POLL_S if get_wave_animator().needs_live_repaint(self._clock()) else DEFAULT_POLL_S
-            )
-        )
+        self._poller = KeyPoller(key_source)
         self._size = size or get_terminal_size
         self._clock = clock
+        self._pacer = LiveFramePacer(clock)
         self._epoch = self._clock()
         self._chars: list[str] = list(initial)
         self._cursor = len(self._chars)
@@ -1440,21 +1547,15 @@ class BentoTextInput:
         self._differ.write_frame(self._output, self._frame())
 
     def _wait_key(self) -> str:
-        last_size = self._size()
-        last_footer = self._footer()
-        while True:
-            k = self._read_key()
-            if k:
-                return k
-            cur_size = self._size()
-            if cur_size != last_size:
-                self._differ.reset()
-            cur_footer = self._footer()
-            anim_tick = get_wave_animator().needs_live_repaint(self._clock())
-            if cur_size != last_size or cur_footer != last_footer or anim_tick:
-                last_size = cur_size
-                last_footer = cur_footer
-                self._paint()
+        return wait_for_key(
+            self._poller,
+            clock=self._clock,
+            size=self._size,
+            footer=self._footer,
+            repaint=self._paint,
+            reset_frame=self._differ.reset,
+            pacer=self._pacer,
+        )
 
     def run(self) -> BentoTextInputResult:
         self._differ.reset()

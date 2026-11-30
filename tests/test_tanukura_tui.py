@@ -304,3 +304,122 @@ def test_standalone_demo_cli_app_runs_cleanly() -> None:
     st = demo.run()
     assert st["edge_cache"] is False
     assert TANUKURA_TUI_FOOTER_LABEL in strip_ansi(buf.getvalue())
+
+
+class _ManualClock:
+    """Deterministic monotonic clock the test advances by hand."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, dt: float) -> None:
+        self.now += dt
+
+
+class _FakeAnimator:
+    """Animator stub: `live` decides whether the Wagara canvas wants frames."""
+
+    def __init__(self, live: bool) -> None:
+        self.live = live
+
+    def needs_live_repaint(self, now: float, style_id: str | None = None) -> bool:
+        return self.live
+
+
+class _FakePoller:
+    """Key poller stub that burns its timeout on the fake clock and yields `""` until the deadline."""
+
+    is_custom = False
+
+    def __init__(self, clock: _ManualClock, stop_at: float) -> None:
+        self._clock = clock
+        self._stop_at = stop_at
+        self.timeouts: list[float] = []
+
+    def poll(self, timeout: float) -> str:
+        self.timeouts.append(timeout)
+        self._clock.advance(timeout)
+        return "q" if self._clock.now >= self._stop_at else ""
+
+
+def test_wait_for_key_paces_live_frames_on_the_clock(monkeypatch) -> None:
+    """Live Wagara frames must follow the wall clock, not the length of the key poll."""
+    import tanukura_tui.engine as engine
+
+    monkeypatch.setattr(engine, "get_wave_animator", lambda: _FakeAnimator(True))
+    clock = _ManualClock()
+    poller = _FakePoller(clock, stop_at=1.0)
+    paints: list[float] = []
+
+    key = engine.wait_for_key(
+        poller,
+        clock=clock,
+        size=lambda: (120, 30),
+        footer=lambda: "footer",
+        repaint=lambda: paints.append(clock.now),
+        reset_frame=lambda: None,
+        pacer=engine.LiveFramePacer(clock),
+    )
+
+    assert key == "q"
+    # Short poll slices, never one long block that would starve the canvas.
+    assert poller.timeouts
+    assert all(t <= engine.ANIM_FRAME_S + 1e-9 for t in poller.timeouts)
+    # ~30 fps across the simulated second, with evenly spaced frames.
+    assert 28 <= len(paints) <= 32
+    gaps = [b - a for a, b in zip(paints, paints[1:], strict=False)]
+    assert gaps and all(0.0 < gap <= engine.ANIM_FRAME_S + 1e-9 for gap in gaps)
+
+
+def test_wait_for_key_idles_without_repainting(monkeypatch) -> None:
+    """A calm canvas must not repaint on every poll, and the poll may block for the full idle budget."""
+    import tanukura_tui.engine as engine
+
+    monkeypatch.setattr(engine, "get_wave_animator", lambda: _FakeAnimator(False))
+    clock = _ManualClock()
+    poller = _FakePoller(clock, stop_at=0.3)
+    paints: list[float] = []
+
+    key = engine.wait_for_key(
+        poller,
+        clock=clock,
+        size=lambda: (120, 30),
+        footer=lambda: "footer",
+        repaint=lambda: paints.append(clock.now),
+        reset_frame=lambda: None,
+        pacer=engine.LiveFramePacer(clock),
+    )
+
+    assert key == "q"
+    assert all(t == engine.DEFAULT_POLL_S for t in poller.timeouts)
+    assert paints == []
+
+
+def test_wait_for_key_repaints_on_resize(monkeypatch) -> None:
+    """A terminal resize still forces an immediate frame reset + repaint between canvas frames."""
+    import tanukura_tui.engine as engine
+
+    monkeypatch.setattr(engine, "get_wave_animator", lambda: _FakeAnimator(False))
+    clock = _ManualClock()
+    poller = _FakePoller(clock, stop_at=0.25)
+    events: list[str] = []
+
+    def size() -> tuple[int, int]:
+        return (100, 30) if clock() >= 0.15 else (120, 30)
+
+    key = engine.wait_for_key(
+        poller,
+        clock=clock,
+        size=size,
+        footer=lambda: "footer",
+        repaint=lambda: events.append(f"paint@{clock.now:.2f}"),
+        reset_frame=lambda: events.append(f"reset@{clock.now:.2f}"),
+        pacer=engine.LiveFramePacer(clock),
+    )
+
+    assert key == "q"
+    assert events == ["reset@0.16", "paint@0.16"], events
+

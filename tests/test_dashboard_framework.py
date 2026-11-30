@@ -57,6 +57,7 @@ from tanukura_tui import (
     render_meter_bar,
     render_series_chart,
     render_sparkline,
+    render_wagara_canvas,
     set_active_appearance,
     set_active_capabilities,
     set_active_look_style,
@@ -170,6 +171,31 @@ def test_braille_canvas_and_sparkline_chart_meter_fallbacks() -> None:
 
         bar = render_meter_bar(0.68, 18, glyph_mode=mode, role="warning")
         assert visual_cell_width(bar) == 18
+
+
+def test_a_standalone_wagara_canvas_block_fills_the_rows_with_no_frame() -> None:
+    """The drawer has no frame to paint into, so it asks for the canvas as a block of its own."""
+    braille = {chr(code) for code in range(0x2800, 0x2900)}
+    try:
+        set_active_capabilities(TerminalCapabilities(glyph_mode="braille"))
+        set_active_appearance(background_id="seigaiha")
+        rows = render_wagara_canvas(40, 6)
+        assert len(rows) == 6
+        assert {visual_cell_width(row) for row in rows} == {40}
+        assert any(set(strip_ansi(row)) & braille for row in rows)
+        assert render_wagara_canvas(40, 0) == []
+
+        # `muji` is the blank canvas: there is nothing to draw, so the block stays empty.
+        set_active_appearance(background_id="muji")
+        assert [strip_ansi(row) for row in render_wagara_canvas(40, 3)] == ["", "", ""]
+
+        # An ASCII terminal gets blank rows instead of braille it cannot print.
+        set_active_appearance(background_id="seigaiha")
+        set_active_capabilities(TerminalCapabilities(glyph_mode="ascii"))
+        assert [strip_ansi(row) for row in render_wagara_canvas(20, 2)] == ["", ""]
+    finally:
+        set_active_appearance(background_id="seigaiha")
+        set_active_capabilities(TerminalCapabilities())
 
 
 def test_datasource_ringbuffer_error_isolation_and_scheduler() -> None:

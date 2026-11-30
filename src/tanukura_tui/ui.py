@@ -9,6 +9,7 @@ import textwrap
 import time
 import unicodedata
 from collections.abc import Callable, Collection, Sequence
+from functools import lru_cache
 from typing import Any
 
 from tanukura_tui.capabilities import (
@@ -83,6 +84,18 @@ def compute_pane_gutter(usable_cols: int) -> int:
     if usable_cols >= 80:
         return 3
     return 0
+
+
+def pane_divider(usable_cols: int, *, gutter: int | None = None) -> str:
+    """The vertical rule between two panes, `gutter` blank cells on either side of it.
+
+    `join_two_columns` and the Code Puppy takeover both draw that seam, so the glyph, its
+    colour and the margin around it are decided here once.
+    """
+    look = get_active_look_style()
+    thm = get_active_theme()
+    g = compute_pane_gutter(usable_cols) if gutter is None else max(1, gutter)
+    return f"{' ' * g}{fg_hex(thm.primary)}{look.rule_divider}{ANSI_RESET}{' ' * g}"
 
 
 # ---------------------------------------------------------------------------
@@ -1053,8 +1066,12 @@ except ImportError:
     _wcswidth_fn = None
 
 
+@lru_cache(maxsize=4096)
 def char_cell_width(ch: str) -> int:
-    """Return terminal cell width (0, 1, or 2) of a single character."""
+    """Return terminal cell width (0, 1, or 2) of a single character.
+
+    Cached: every frame measures thousands of one-character cells, and `wcwidth` is the hot path.
+    """
     if not ch or ch in ("\r", "\n"):
         return 0
     if 0x2800 <= ord(ch) <= 0x28FF:
@@ -1492,8 +1509,7 @@ def _parse_ansi_row_cells(line: str, width: int) -> list[tuple[str, str, int]]:
 
 def _mark_pane_boxes_and_text(
     grid: list[list[tuple[str, str, int]]],
-    protected: list[list[bool]],
-    solid_object: list[list[bool]],
+    blocked: list[list[bool]],
     x_start: int,
     x_end: int,
 ) -> None:
@@ -1526,8 +1542,7 @@ def _mark_pane_boxes_and_text(
             if lch in _BOX_SIDE_LEFT and rch in _BOX_SIDE_RIGHT:
                 for bx in range(lx, rx + 1):
                     in_box[y][bx] = True
-                    protected[y][bx] = True
-                    solid_object[y][bx] = True
+                    blocked[y][bx] = True
                 if not (lch in _BOX_BOT_LEFT and rch in _BOX_BOT_RIGHT):
                     continuing.append((lx, rx))
         active_boxes = continuing
@@ -1550,16 +1565,85 @@ def _mark_pane_boxes_and_text(
                     span_l = max(x_start, run_start - 2 if run_start - x_start <= 4 else run_start)
                     span_r = min(x_end - 1, run_end)
                     for sx in range(span_l, span_r + 1):
-                        protected[y][sx] = True
-                        solid_object[y][sx] = True
+                        blocked[y][sx] = True
                     run_start = tx
                     run_end = fg_end
         if run_start >= 0:
             span_l = max(x_start, run_start - 2 if run_start - x_start <= 4 else run_start)
             span_r = min(x_end - 1, run_end)
             for sx in range(span_l, span_r + 1):
-                protected[y][sx] = True
-                solid_object[y][sx] = True
+                blocked[y][sx] = True
+
+
+def _dilate_mask(mask: Sequence[Sequence[bool]], radius: int) -> list[list[bool]]:
+    """Chebyshev dilation: True where any `mask` cell sits within `radius` rows & columns.
+
+    Separable (row window then column window) so the Wagara fade halo costs `O(w·h)` instead of
+    scanning a `(2r+1)²` neighbourhood for every single cell of every frame.
+    """
+    h = len(mask)
+    w = len(mask[0]) if h > 0 else 0
+    if h == 0 or w == 0:
+        return []
+
+    horiz = [[False] * w for _ in range(h)]
+    for y in range(h):
+        row = mask[y]
+        prefix = [0] * (w + 1)
+        for x in range(w):
+            prefix[x + 1] = prefix[x] + (1 if row[x] else 0)
+        out_row = horiz[y]
+        for x in range(w):
+            lo = x - radius if x > radius else 0
+            hi = x + radius + 1 if x + radius < w else w
+            out_row[x] = prefix[hi] > prefix[lo]
+
+    dilated = [[False] * w for _ in range(h)]
+    for x in range(w):
+        prefix = [0] * (h + 1)
+        for y in range(h):
+            prefix[y + 1] = prefix[y] + (1 if horiz[y][x] else 0)
+        for y in range(h):
+            lo = y - radius if y > radius else 0
+            hi = y + radius + 1 if y + radius < h else h
+            if prefix[hi] > prefix[lo]:
+                dilated[y][x] = True
+    return dilated
+
+
+@lru_cache(maxsize=8)
+def _wagara_glyph_rows(style_id: str, w: int, h: int, sx: int = 0, sy: int = 0) -> tuple[tuple[str, ...], ...]:
+    """Static Wagara glyph field for a `(style, width, height)` canvas whose cell (0, 0) sits at
+    pattern cell `(sx, sy)`; it only changes on resize."""
+    return tuple(tuple(wagara_glyph_for_style(style_id, x + sx, y + sy) for x in range(w)) for y in range(h))
+
+
+# Wave look-up tables repeat on their own grid; the shift keeps glyphs and waves on one period.
+_WAVE_LUT_PERIOD = {"seigaiha": (24, 6), "asanoha": (12, 10), "kikko": (12, 10)}
+
+
+def _pattern_shift(style_id: str, origin: tuple[int, int] | None) -> tuple[int, int]:
+    """`(sx, sy)` that pins the pattern to the terminal's top-right corner, in `[0, period)`.
+
+    `origin = (dx, dy)` says where canvas cell (0, 0) is: `dx` columns left of the terminal's
+    right edge and `dy` rows below its top. Pattern column `x - dx` and row `y + dy` are the
+    same cell of the terminal whatever the canvas's width or place, so resizing the terminal or
+    the drawer leaves every glyph where it was. Reduced mod the period so wave fronts, which
+    run from column 0, never travel through empty canvas.
+    """
+    if origin is None:
+        return 0, 0
+    spec = WAGARA_BACKGROUNDS.get(style_id) or WAGARA_BACKGROUNDS[DEFAULT_BACKGROUND_ID]
+    lut_w, lut_h = _WAVE_LUT_PERIOD.get(style_id, (1, 1))
+    px = math.lcm(len(spec.tile[0]), lut_w)
+    py = math.lcm(len(spec.tile), lut_h)
+    dx, dy = origin
+    return (-int(dx)) % px, int(dy) % py
+
+
+def top_right_origin(canvas_left: int, canvas_top: int, terminal_width: int) -> tuple[int, int]:
+    """`origin` for a canvas drawn from terminal column `canvas_left`, row `canvas_top` (0-based)."""
+    return int(terminal_width) - int(canvas_left), int(canvas_top)
 
 
 def apply_canvas_circle_pattern(
@@ -1572,8 +1656,13 @@ def apply_canvas_circle_pattern(
     background_id: str | None = None,
     now_ts: float | None = None,
     animate_wave: bool | None = None,
+    origin: tuple[int, int] | None = None,
 ) -> list[str]:
-    """Composite the active Japanese Wagara background with 4-edge + Bento fade & Seigaiha wave animation."""
+    """Composite the active Japanese Wagara background with 4-edge + Bento fade & Seigaiha wave animation.
+
+    `origin` (see `top_right_origin`) pins the pattern to the terminal's top-right corner;
+    without it the pattern starts at the canvas's own top-left cell.
+    """
     thm = theme or _ACTIVE_THEME
     bg_style = background_id or _ACTIVE_BACKGROUND_ID
     caps = get_active_capabilities()
@@ -1584,17 +1673,18 @@ def apply_canvas_circle_pattern(
         return []
     if bg_style == "muji" or caps.glyph_mode != "braille":
         return list(body_lines)
+    sx, sy = _pattern_shift(bg_style, origin)
 
     grid = [_parse_ansi_row_cells(ln, w) for ln in body_lines]
-    protected = [[False] * w for _ in range(h)]
-    solid_object = [[False] * w for _ in range(h)]
+    blocked = [[False] * w for _ in range(h)]
 
     for y in range(h):
+        row = grid[y]
+        blocked_row = blocked[y]
         for x in range(w):
-            ch, _, cw = grid[y][x]
+            ch, _, cw = row[x]
             if cw == 0 or ch != " ":
-                protected[y][x] = True
-                solid_object[y][x] = True
+                blocked_row[x] = True
 
     if protected_rects:
         for rx, ry, rw, rh in protected_rects:
@@ -1603,28 +1693,27 @@ def apply_canvas_circle_pattern(
             x0 = max(0, rx)
             x1 = min(w, rx + rw)
             for py in range(y0, y1):
-                p_row = protected[py]
-                s_row = solid_object[py]
+                b_row = blocked[py]
                 for px in range(x0, x1):
-                    p_row[px] = True
-                    s_row[px] = True
+                    b_row[px] = True
 
     if divider_col is not None and 0 <= divider_col < w:
         for y in range(h):
-            protected[y][divider_col] = True
-            solid_object[y][divider_col] = True
-        _mark_pane_boxes_and_text(grid, protected, solid_object, 0, divider_col)
-        _mark_pane_boxes_and_text(grid, protected, solid_object, divider_col + 1, w)
+            blocked[y][divider_col] = True
+        _mark_pane_boxes_and_text(grid, blocked, 0, divider_col)
+        _mark_pane_boxes_and_text(grid, blocked, divider_col + 1, w)
     elif not protected_rects:
-        _mark_pane_boxes_and_text(grid, protected, solid_object, 0, w)
+        _mark_pane_boxes_and_text(grid, blocked, 0, w)
 
     sgr_near = fg_hex(thm.canvas_near_black)
     sgr_mid = fg_hex(thm.canvas_mid)
     sgr_far = fg_hex(thm.canvas_grey)
+    sgr_by_dist = (sgr_near, sgr_near, sgr_mid, sgr_far)
 
     rgb_near = _hex_to_rgb_tuple(thm.canvas_near_black)
     rgb_mid = _hex_to_rgb_tuple(thm.canvas_mid)
     rgb_far = _hex_to_rgb_tuple(thm.canvas_grey)
+    rgb_by_dist = (rgb_near, rgb_near, rgb_mid, rgb_far)
 
     use_wave = (bg_style != "muji") and (
         _WAVE_ANIMATOR.enabled if animate_wave is None else bool(animate_wave)
@@ -1632,20 +1721,35 @@ def apply_canvas_circle_pattern(
     red_mix = 0.0
     if use_wave:
         ts = time.monotonic() if now_ts is None else now_ts
-        _WAVE_ANIMATOR.advance(ts, w, h, style_id=bg_style)
+        _WAVE_ANIMATOR.advance(ts, w + sx, h + sy, style_id=bg_style)
         red_mix = _WAVE_ANIMATOR.red_pulse_mix(ts)
+
+    # 1-cell and 2-cell halos around every blocked cell, computed once per frame rather than per cell.
+    near_solid = _dilate_mask(blocked, 1)
+    far_solid = _dilate_mask(blocked, 2)
+    glyph_rows = _wagara_glyph_rows(bg_style, w, h, sx, sy)
+
+    # 4-edge fade: left window edge (`x + 1`), right window edge (`w - x`), and the pane divider.
+    h_edge = [min(x + 1, w - x) for x in range(w)]
+    if divider_col is not None:
+        h_edge = [min(edge, abs(x - divider_col)) for x, edge in enumerate(h_edge)]
 
     out_lines: list[str] = []
     for y in range(h):
         d_top_bot = min(y + 1, h - y)
+        grid_row = grid[y]
+        blocked_row = blocked[y]
+        near_row = near_solid[y]
+        far_row = far_solid[y]
+        glyph_row = glyph_rows[y]
         parts: list[str] = []
         cur_sgr = ""
 
         for x in range(w):
-            ch, sgr, cw = grid[y][x]
+            ch, sgr, cw = grid_row[x]
             if cw == 0:
                 continue
-            if protected[y][x]:
+            if blocked_row[x]:
                 if sgr != cur_sgr:
                     if cur_sgr:
                         parts.append(ANSI_RESET)
@@ -1655,41 +1759,14 @@ def apply_canvas_circle_pattern(
                 parts.append(ch)
                 continue
 
-            # 4-edge fade: top, bottom, left window edge (`x + 1`), AND right window edge (`w - x`)!
-            dist = min(d_top_bot, x + 1, w - x)
-            if divider_col is not None:
-                dist = min(dist, abs(x - divider_col))
-
+            dist = d_top_bot if d_top_bot < h_edge[x] else h_edge[x]
             if dist > 1:
-                y0, y1 = max(0, y - 1), min(h - 1, y + 1)
-                x0, x1 = max(0, x - 1), min(w - 1, x + 1)
-                found_1 = False
-                for ny in range(y0, y1 + 1):
-                    row_solid = solid_object[ny]
-                    for nx in range(x0, x1 + 1):
-                        if row_solid[nx]:
-                            found_1 = True
-                            break
-                    if found_1:
-                        break
-                if found_1:
+                if near_row[x]:
                     dist = 1
-                elif dist > 2:
-                    y2_0, y2_1 = max(0, y - 2), min(h - 1, y + 2)
-                    x2_0, x2_1 = max(0, x - 2), min(w - 1, x + 2)
-                    found_2 = False
-                    for ny in range(y2_0, y2_1 + 1):
-                        row_solid = solid_object[ny]
-                        for nx in range(x2_0, x2_1 + 1):
-                            if row_solid[nx]:
-                                found_2 = True
-                                break
-                        if found_2:
-                            break
-                    if found_2:
-                        dist = 2
+                elif dist > 2 and far_row[x]:
+                    dist = 2
 
-            glyph = wagara_glyph_for_style(bg_style, x, y)
+            glyph = glyph_row[x]
             if glyph == " ":
                 if cur_sgr:
                     parts.append(ANSI_RESET)
@@ -1697,12 +1774,12 @@ def apply_canvas_circle_pattern(
                 parts.append(" ")
                 continue
 
-            target_sgr = sgr_near if dist <= 1 else (sgr_mid if dist == 2 else sgr_far)
+            target_sgr = sgr_by_dist[dist if dist < 3 else 3]
             if use_wave:
-                anim_hit = _WAVE_ANIMATOR.cell_color_override(bg_style, x, y, red_mix)
+                anim_hit = _WAVE_ANIMATOR.cell_color_override(bg_style, x + sx, y + sy, red_mix)
                 if anim_hit is not None:
                     inten, target_wave_rgb = anim_hit
-                    base_rgb = rgb_near if dist <= 1 else (rgb_mid if dist == 2 else rgb_far)
+                    base_rgb = rgb_by_dist[dist if dist < 3 else 3]
                     # Respect 4-edge & Bento 1-cell halo so animations duck gently into near-black next to borders!
                     halo_atten = 0.24 if dist <= 1 else (0.64 if dist == 2 else 1.0)
                     r_c, g_c, b_c = _lerp_rgb(base_rgb, target_wave_rgb, inten * halo_atten)
@@ -1720,6 +1797,36 @@ def apply_canvas_circle_pattern(
         out_lines.append("".join(parts))
 
     return out_lines
+
+
+def render_wagara_canvas(
+    width: int,
+    height: int,
+    *,
+    background_id: str | None = None,
+    now_ts: float | None = None,
+    origin: tuple[int, int] | None = None,
+) -> list[str]:
+    """A free-standing block of the active Wagara background: `height` rows of `width` cells.
+
+    `compose_framed_screen` paints the canvas itself, so anything with a frame already has one.
+    This is for the panes that have no frame to paint into — the drawer's spare rows above
+    Code Puppy's editor — where a blank rectangle would be the only thing left to look at.
+
+    The block fades from its own four edges and rides the Seigaiha wave animation exactly as
+    the framed canvas does, because it is the framed canvas: an all-blank body, which leaves
+    every cell open.
+    """
+    h = max(0, int(height))
+    if h == 0:
+        return []
+    return apply_canvas_circle_pattern(
+        [""] * h,
+        max(1, int(width)),
+        background_id=background_id,
+        now_ts=now_ts,
+        origin=origin,
+    )
 
 
 # ---------------------------------------------------------------------------

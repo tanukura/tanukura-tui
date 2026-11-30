@@ -19,6 +19,7 @@ from tanukura_tui.engine import (
     DEFAULT_POLL_S,
     FrameDiffer,
     Key,
+    LiveFramePacer,
     compose_framed_screen,
     get_terminal_size,
     read_key,
@@ -154,6 +155,7 @@ class BentoDashboardRunner:
         self._key_source = key_source
         self._size = size or get_terminal_size
         self._clock = clock
+        self._pacer = LiveFramePacer(clock)
 
         all_sources: list[DataSource[Any]] = [*extra_sources, *spec.sources]
         self._scheduler = DashboardScheduler(all_sources, clock=clock)
@@ -405,7 +407,10 @@ class BentoDashboardRunner:
         if self._key_source is not None:
             return self._key_source()
         anim_needed = get_wave_animator().needs_live_repaint(self._clock())
-        poll_budget = ANIM_POLL_S if anim_needed else min(DEFAULT_POLL_S * 2.0, self._scheduler.next_deadline_delay(0.18))
+        if anim_needed:
+            poll_budget = self._pacer.poll_timeout(animating=True)
+        else:
+            poll_budget = min(DEFAULT_POLL_S * 2.0, self._scheduler.next_deadline_delay(0.18))
         return read_key(timeout=max(0.015, poll_budget))
 
     def run(self) -> str:
@@ -424,6 +429,8 @@ class BentoDashboardRunner:
 
                 self._scheduler.tick()
                 self._scheduler.consume_wakeup()
+                # Keep the canvas cadence on the clock even when keys or sources repaint early.
+                self._pacer.frame_due()
                 frame = self.render_frame()
                 self._differ.write_frame(out_stream, frame)
 
@@ -433,6 +440,9 @@ class BentoDashboardRunner:
                     if cur_size != last_size:
                         last_size = cur_size
                         self._differ.reset()
+                    if self._custom_key_source:
+                        # A host key source returns at once; yield so an idle dashboard is not a busy spin.
+                        time.sleep(ANIM_POLL_S)
                     continue
 
                 # 1. Modal Confirmation Intercept

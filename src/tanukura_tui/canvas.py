@@ -49,6 +49,15 @@ _ROLE_PRIORITY: dict[str, int] = {
 }
 
 
+def role_for_percent(value: float) -> str:
+    """The role a percentage is painted in: calm, then warning, then error."""
+    if value >= 90:
+        return "error"
+    if value >= 75:
+        return "warning"
+    return "ok"
+
+
 def default_role_sgr(role: str) -> str:
     """Resolve semantic canvas role to active `BentoTheme` foreground SGR."""
     thm = get_active_theme()

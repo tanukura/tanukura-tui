@@ -60,6 +60,7 @@ from tanukura_tui.datasource import (
     SourceStatus,
 )
 from tanukura_tui.engine import (
+    ANIM_FRAME_S,
     ANIM_POLL_S,
     COLLAPSE_PREVIEW_BELOW,
     DEFAULT_POLL_S,
@@ -76,6 +77,8 @@ from tanukura_tui.engine import (
     BentoTextInputResult,
     FrameDiffer,
     Key,
+    KeyPoller,
+    LiveFramePacer,
     bento_terminal_session,
     compose_framed_screen,
     get_terminal_size,
@@ -84,6 +87,7 @@ from tanukura_tui.engine import (
     read_key,
     slice_scrollable_right_pane,
     truncate_ansi_cells,
+    wait_for_key,
     write_pinned_frame,
 )
 from tanukura_tui.layout import (
@@ -104,6 +108,7 @@ from tanukura_tui.pax import (
     PaxShade,
     PaxThemeSpec,
     TanukuraTuiSettingsSource,
+    apply_banner_to_pax,
     apply_theme_to_pax,
     is_pax_installed,
     sync_theme_from_pax,
@@ -198,10 +203,12 @@ from tanukura_tui.ui import (
     get_wave_count,
     is_wave_animation_enabled,
     paint,
+    pane_divider,
     render_appearance_bento_card,
     render_bento_header_box,
     render_horizontal_red_rule,
     render_section_container_box,
+    render_wagara_canvas,
     seigaiha_circle_glyph,
     set_active_appearance,
     set_active_look_style,
@@ -232,6 +239,7 @@ from tanukura_tui.widgets import (
 )
 
 __all__ = [
+    "ANIM_FRAME_S",
     "ANIM_POLL_S",
     "ANSI_BOLD",
     "ANSI_DEFAULT_FG",
@@ -320,9 +328,11 @@ __all__ = [
     "GridItemSpec",
     "GridSolution",
     "Key",
+    "KeyPoller",
     "KpiItem",
     "KpiTile",
     "LayoutMode",
+    "LiveFramePacer",
     "LogEntry",
     "LogStreamTile",
     "LookStyleSpec",
@@ -354,6 +364,7 @@ __all__ = [
     "UnsafeGuardExpressionError",
     "WagaraBackgroundSpec",
     "apply_canvas_circle_pattern",
+    "apply_banner_to_pax",
     "apply_theme_to_pax",
     "asanoha_cell_facet_meta",
     "bento_terminal_session",
@@ -395,6 +406,7 @@ __all__ = [
     "kikko_cell_hex_meta",
     "normalize_hex_color",
     "paint",
+    "pane_divider",
     "parse_key_char",
     "read_key",
     "render_appearance_bento_card",
@@ -408,6 +420,7 @@ __all__ = [
     "render_section_container_box",
     "render_series_chart",
     "render_sparkline",
+    "render_wagara_canvas",
     "resolve_look_for_capabilities",
     "rgb_to_ansi16_sgr",
     "rgb_to_ansi256",
@@ -432,6 +445,7 @@ __all__ = [
     "truncate_ansi_cells",
     "visual_cell_width",
     "wagara_glyph_for_style",
+    "wait_for_key",
     "wcag_contrast_on_black",
     "write_pinned_frame",
 ]
