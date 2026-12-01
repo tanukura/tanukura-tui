@@ -4,10 +4,12 @@
     python -m tanukura_tui.tensor_addon install --ref v0.2.0
     python -m tanukura_tui.tensor_addon status
     python -m tanukura_tui.tensor_addon uninstall    # its own uninstall, then the clone
+    python -m tanukura_tui.tensor_addon ensure       # start its two local services, hidden
 
 tanukura-tensor installs itself (its `install.py`) and backs itself out (its `uninstall.py`);
-this module only clones it, picks the version, and runs those two scripts. Standard library
-and the git CLI only, so it works before anything else is installed.
+this module only clones it, picks the version, runs those two scripts, and (through
+`ensure_services`) starts the services Code Puppy talks to. Standard library and the git CLI
+only, so it works before anything else is installed.
 
 The clone lives in %LOCALAPPDATA%\\Tanukura\\tanukura-tensor (~/.local/share/Tanukura/... off
 Windows; `--dir` or $TANUKURA_TENSOR_DIR to move it). A note in the clone's .git folder says
@@ -23,11 +25,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
 REPO = "https://github.com/tanukura/tanukura-tensor.git"
 _NOTE = "tanukura-tui-addon.json"  # inside .git: never shows up as a change in the clone
+_HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def default_dir() -> Path:
@@ -96,9 +100,65 @@ def status(dest: Path | None = None) -> dict:
     return {"installed": True, "dir": str(dest), "version": _git("describe", "--tags", "--always", cwd=dest), **_note(dest)}
 
 
+def venv_python(dest: Path | None = None) -> Path | None:
+    """The add-on's own interpreter, or None until its `install.py` has made the venv."""
+    dest = dest or default_dir()
+    for parts in ((".venv", "Scripts", "python.exe"), (".venv", "bin", "python")):
+        py = dest.joinpath(*parts)
+        if py.is_file():
+            return py
+    return None
+
+
+def autostart_with_tui(dest: Path | None = None) -> bool:
+    """`[tensor].autostart_with_tui` from the clone's tensor.toml; true when unset or unreadable."""
+    dest = dest or default_dir()
+    for name in ("tensor.toml", "tensor.example.toml"):
+        cfg = dest / name
+        if not cfg.is_file():
+            continue
+        try:
+            return bool(tomllib.loads(cfg.read_text(encoding="utf-8")).get("tensor", {}).get("autostart_with_tui", True))
+        except (OSError, ValueError):
+            return True
+    return True
+
+
+def ensure_services(dest: Path | None = None, *, timeout: float = 10.0, python: Path | None = None,
+                    run: Callable[..., object] = subprocess.run) -> dict:
+    """Start the add-on's two local services, hidden and idempotent; the add-on's JSON back.
+
+    Nothing is started when the add-on is not installed (`{"installed": False}`) or when
+    `[tensor].autostart_with_tui` is false (`{"installed": True, "autostart": False}`). The
+    services themselves health-check first, so calling this twice starts nothing twice.
+    """
+    dest = dest or default_dir()
+    if not (dest / ".git").exists():
+        return {"installed": False, "dir": str(dest)}
+    py = python or venv_python(dest)
+    if py is None:
+        return {"installed": False, "dir": str(dest), "reason": "the add-on's venv is missing; run its install.py"}
+    if not autostart_with_tui(dest):
+        return {"installed": True, "autostart": False, "dir": str(dest)}
+    try:
+        out = run([str(py), "-m", "tanukura_tensor.cli", "services", "ensure"], cwd=dest, capture_output=True,
+                  text=True, timeout=timeout + 60, creationflags=_HIDDEN,
+                  env=os.environ | {"PYTHONUTF8": "1"})
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"installed": True, "dir": str(dest), "error": f"could not start the services: {exc}"}
+    try:
+        services = json.loads(getattr(out, "stdout", "") or "{}")
+    except ValueError:
+        services = {}
+    if not services:
+        detail = (getattr(out, "stderr", "") or getattr(out, "stdout", "") or "").strip()[-400:]
+        return {"installed": True, "dir": str(dest), "error": detail or "the add-on printed no services"}
+    return {"installed": True, "autostart": True, "dir": str(dest), "services": services}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="tanukura-tensor-addon", description=__doc__.split("\n\n")[0])
-    ap.add_argument("verb", choices=["install", "uninstall", "status"])
+    ap.add_argument("verb", choices=["install", "uninstall", "status", "ensure"])
     ap.add_argument("--dir", type=Path, help="where the clone lives (default: %%LOCALAPPDATA%%/Tanukura/tanukura-tensor)")
     ap.add_argument("--repo", default=os.environ.get("TANUKURA_TENSOR_REPO", REPO))
     ap.add_argument("--ref", help="tag or branch to install (default: newest tag, else the default branch)")
@@ -109,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
             out = install(a.dir, repo=a.repo, ref=a.ref)
         elif a.verb == "uninstall":
             out = uninstall(a.dir, keep_clone=a.keep_clone)
+        elif a.verb == "ensure":
+            out = ensure_services(a.dir)
         else:
             out = status(a.dir)
     except (subprocess.CalledProcessError, OSError) as exc:
