@@ -35,6 +35,7 @@ from tanukura_tui.console_deck import (
     _bento_box,
     _pad,
 )
+from tanukura_tui.engine import truncate_ansi_cells
 from tanukura_tui.rom_genie import (
     COMPUTE_PLACEMENTS,
     SPARK_ATTENTIONS,
@@ -52,13 +53,34 @@ from tanukura_tui.ui import (
     apply_canvas_circle_pattern,
     fg_hex,
     get_active_theme,
+    visual_cell_width,
 )
 
 _DIFFUSION_HOSTS: tuple[str, ...] = ("spire-gpu", "spark-a", "spark-b", "spark-tp2")
 _SINGLE_HOSTS: tuple[str, ...] = ("spire-gpu", "spark-a", "spark-b")
 _RESERVE_PRESETS: tuple[int, ...] = (4, 8, 12, 16)
+_FAVORITE_KEYS: tuple[str, ...] = ("alt-f", "alt+f", "m-f", "meta+f", "\x1bf")
+_BENTO_JUMP_KEYS: tuple[str, ...] = ("shift-tab", "backtab", "s-tab", "\x1b[z")
 
 __all__ = ["RomGeniePanel"]
+
+
+def _clip_pad(text: str, width: int, *, right: bool = False) -> str:
+    """Clip plain text to `width` visual cells (with `…`) and pad to exact `width`."""
+    w = max(0, int(width))
+    if w == 0:
+        return ""
+    clean = str(text or "")
+    vw = visual_cell_width(clean)
+    if vw > w:
+        if w == 1:
+            clean = "…"
+            vw = 1
+        else:
+            clean = truncate_ansi_cells(clean, w - 1) + "…"
+            vw = visual_cell_width(clean)
+    pad = max(0, w - vw)
+    return (" " * pad + clean) if right else (clean + " " * pad)
 
 
 @dataclass
@@ -115,7 +137,7 @@ class RomGeniePanel:
         self.draft_name: str = ""
         self.pending_download_plan: ModelPipelinePlan | None = None
         self.last_pipeline_plan: ModelPipelinePlan | None = None
-        self.status_message: str = "alt+m focus · Tab workshop/catalog · ←/→ placement · / search"
+        self.status_message: str = "alt+t focus · Tab tabs · Shift+Tab bento · alt+f fav · ←/→ placement · / search"
 
     # -- active cart & cheat resolution --------------------------------------
     def _current_cart(self) -> CartridgeSpec | None:
@@ -149,7 +171,10 @@ class RomGeniePanel:
     def available_groups(self, cart: CartridgeSpec | None) -> list[str]:
         if cart is None or not cart.cheat_codes:
             return ["ALL"]
-        return ["ALL", *[grp for grp, _ in group_cheat_codes(cart.cheat_codes)]]
+        base = ["ALL"]
+        if any(c.favorite for c in cart.cheat_codes):
+            base.append("FAVS")
+        return [*base, *[grp for grp, _ in group_cheat_codes(cart.cheat_codes)]]
 
     def filtered_cheats(self, cart: CartridgeSpec | None) -> list[CheatCode]:
         if cart is None:
@@ -251,12 +276,49 @@ class RomGeniePanel:
             self.status_message = f"★ SAVED ACTIVE {cheat.code} on {updated.name} ({cheat.placement.label})"
         return cheat
 
+    def toggle_favorite_selected(self) -> CheatCode | None:
+        """Toggle `favorite` on the highlighted Cheat Code, persist to TOML, and pin favorites to the top."""
+        cart = self._current_cart()
+        if cart is None or not cart.cheat_codes:
+            return None
+        cheat: CheatCode | None = None
+        if self.focus_zone == "catalog":
+            items = self.filtered_cheats(cart)
+            if items:
+                cheat = items[min(self.catalog_index, len(items) - 1)]
+        if cheat is None:
+            cheat = self._current_cheat(cart)
+        if cheat is None:
+            return None
+
+        updated_cheat = cheat.with_favorite(not cheat.favorite)
+        updated_cart = cart.with_updated_cheat(updated_cheat, activate=False)
+        self._save_cart(updated_cart)
+        self.selected_cheat_code = updated_cheat.code
+
+        if self.group_filter == "FAVS" and not any(c.favorite for c in updated_cart.cheat_codes):
+            self.group_filter = "ALL"
+
+        refreshed = self.filtered_cheats(updated_cart)
+        for idx, item in enumerate(refreshed):
+            if item.code == updated_cheat.code:
+                self.catalog_index = idx
+                break
+        else:
+            self.catalog_index = max(0, min(self.catalog_index, max(0, len(refreshed) - 1)))
+
+        if updated_cheat.favorite:
+            self.status_message = f"★ FAVORITED {updated_cheat.code} · {updated_cheat.name} (pinned to top)"
+        else:
+            self.status_message = f"Unfavorited {updated_cheat.code} · {updated_cheat.name}"
+        return updated_cheat
+
     def mint_cheat_code(self, name: str) -> CheatCode | None:
         cart = self._current_cart()
         clean = (name or "").strip()
         if cart is None or not clean:
             return None
-        grp = self.group_filter if self.group_filter not in ("", "ALL") else "Custom"
+        grp = self.group_filter if self.group_filter not in ("", "ALL", "FAVS") else "Custom"
         updated, created = cart.with_added_cheat(clean, group=grp, activate=True)
         self._save_cart(updated)
         self.selected_cheat_code = created.code
@@ -494,6 +556,9 @@ class RomGeniePanel:
                 return "edit"
             return "noop"
 
+        if k in _FAVORITE_KEYS:
+            return "select" if self.toggle_favorite_selected() is not None else "noop"
+
         if k in ("escape", "esc"):
             if self.focus_zone == "catalog":
                 self.focus_zone = "workshop"
@@ -506,7 +571,7 @@ class RomGeniePanel:
             self.search_active = True
             return "edit"
 
-        if k == "tab":
+        if k in _BENTO_JUMP_KEYS:
             self.focus_zone = "catalog" if self.focus_zone == "workshop" else "workshop"
             return "nav"
 
@@ -531,14 +596,32 @@ class RomGeniePanel:
                 return "nav"
             items = self.filtered_cheats(cart)
             if not items:
+                if k in ("up", "k"):
+                    fields = self._fields()
+                    self.focus_zone = "workshop"
+                    self.cursor = max(0, len(fields) - 1)
+                    return "nav"
+                if k in ("down", "j"):
+                    self.focus_zone = "workshop"
+                    self.cursor = 0
+                    return "nav"
                 return "noop"
             if k in ("up", "k"):
-                self.catalog_index = (self.catalog_index - 1) % len(items)
-                self.selected_cheat_code = items[self.catalog_index].code
+                if self.catalog_index > 0:
+                    self.catalog_index -= 1
+                    self.selected_cheat_code = items[self.catalog_index].code
+                else:
+                    fields = self._fields()
+                    self.focus_zone = "workshop"
+                    self.cursor = max(0, len(fields) - 1)
                 return "nav"
             if k in ("down", "j"):
-                self.catalog_index = (self.catalog_index + 1) % len(items)
-                self.selected_cheat_code = items[self.catalog_index].code
+                if self.catalog_index < len(items) - 1:
+                    self.catalog_index += 1
+                    self.selected_cheat_code = items[self.catalog_index].code
+                else:
+                    self.focus_zone = "workshop"
+                    self.cursor = 0
                 return "nav"
             if k in ("enter", "return", " "):
                 chosen = items[min(self.catalog_index, len(items) - 1)]
@@ -558,10 +641,29 @@ class RomGeniePanel:
         self.cursor = max(0, min(self.cursor, len(fields) - 1))
         cur = fields[self.cursor]
         if k in ("up", "k"):
-            self.cursor = (self.cursor - 1) % len(fields)
+            if self.cursor > 0:
+                self.cursor -= 1
+            else:
+                items = self.filtered_cheats(self._current_cart())
+                if items:
+                    self.focus_zone = "catalog"
+                    self.catalog_index = len(items) - 1
+                    self.selected_cheat_code = items[self.catalog_index].code
+                else:
+                    self.cursor = len(fields) - 1
             return "nav"
         if k in ("down", "j"):
-            self.cursor = (self.cursor + 1) % len(fields)
+            if self.cursor < len(fields) - 1:
+                self.cursor += 1
+            else:
+                items = self.filtered_cheats(self._current_cart())
+                if items:
+                    self.focus_zone = "catalog"
+                    self.catalog_index = 0
+                    self.catalog_scroll = 0
+                    self.selected_cheat_code = items[0].code
+                else:
+                    self.cursor = 0
             return "nav"
         if k == "left":
             return self._adjust(cur, -1) if cur.kind in ("cycle", "bool") else "noop"
@@ -695,12 +797,14 @@ class RomGeniePanel:
         blue = fg_hex(_CHEAT_BLUE_HEX)
         muted = default_role_sgr("muted")
         ok = default_role_sgr("ok")
+        warn = default_role_sgr("warn")
         cat_active = self.focused and self.focus_zone == "catalog"
 
         if cart is None:
             return _bento_box("覧", "CHEAT CODE CATALOG", [_pad(f"{muted}No cartridge found.{ANSI_RESET}", inner_w)], box_w)
 
         all_codes = cart.cheat_codes
+        fav_total = sum(1 for c in all_codes if c.favorite)
         groups = self.available_groups(cart)
         if self.group_filter not in groups:
             self.group_filter = "ALL"
@@ -710,28 +814,82 @@ class RomGeniePanel:
         q_txt = (
             f"{ANSI_BOLD}{cream}{self.search_query}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}{caret}"
             if (self.search_query or caret)
-            else f"{muted}press / to search {len(all_codes)} templates (name, model, group, placement)...{ANSI_RESET}"
+            else f"{muted}press / to search {len(all_codes)} templates · alt+f favorite...{ANSI_RESET}"
         )
         s_lbl = f"{ANSI_BOLD}{red}SEARCH{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if self.search_active else f"{muted}SEARCH{ANSI_RESET}"
         body: list[str] = [_pad(f"{s_lbl}  [ {q_txt} ]", inner_w)]
 
         from tanukura_tui.console_deck import _wrap_group_pills
-        from tanukura_tui.ui import visual_cell_width
 
         pills: list[tuple[str, int]] = []
         for grp in groups:
-            cnt = len(all_codes) if grp == "ALL" else sum(1 for c in all_codes if c.group == grp)
-            lbl = f"{grp} ({cnt})"
-            if grp == self.group_filter:
-                pills.append((f"{ANSI_BOLD}{blue}[{lbl}]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", visual_cell_width(f"[{lbl}]")))
+            if grp == "ALL":
+                cnt = len(all_codes)
+                lbl = f"ALL ({cnt})"
+            elif grp == "FAVS":
+                cnt = fav_total
+                lbl = f"★ FAVS ({cnt})"
             else:
-                pills.append((f"{muted}{lbl}{ANSI_RESET}", visual_cell_width(lbl)))
+                cnt = sum(1 for c in all_codes if c.group == grp)
+                lbl = f"{grp} ({cnt})"
+            if grp == self.group_filter:
+                pill_sgr = warn if grp == "FAVS" else blue
+                pills.append((f"{ANSI_BOLD}{pill_sgr}[{lbl}]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", visual_cell_width(f"[{lbl}]")))
+            else:
+                pill_sgr = warn if grp == "FAVS" else muted
+                pills.append((f"{pill_sgr}{lbl}{ANSI_RESET}", visual_cell_width(lbl)))
         group_lines = _wrap_group_pills(pills, inner_w, prefix_styled=f"{muted}GROUPS{ANSI_RESET}  ", prefix_w=8)
         body.extend(group_lines)
+
+        # Compute fixed column widths from all_codes so scrolling never jitters horizontal alignment.
+        prefix_w = 5  # "▸ ★▶ " / "  ·  "
+        code_w = 9    # "XXXX-XXXX"
+        gap = 2
+        max_grp_w = max((visual_cell_width(f"[{c.group}]") for c in all_codes), default=9)
+        if inner_w >= 84:
+            grp_w = min(20, max(10, max_grp_w))
+            vram_w = 7   # " 14G · " or 7 spaces when <1G
+            plc_w = 16   # "5060 Ti (16G)" / "Spark A (128G)"
+        elif inner_w >= 64:
+            grp_w = min(14, max(10, max_grp_w))
+            vram_w = 7
+            plc_w = 14
+        else:
+            grp_w = min(12, max(8, max_grp_w))
+            vram_w = 0
+            plc_w = 0
+
+        fixed_w = prefix_w + code_w + gap + grp_w + gap + (gap + vram_w + plc_w if plc_w else 0)
+        rem_w = max(10, inner_w - fixed_w)
+        if rem_w >= 42:
+            model_w = min(26, max(14, (rem_w - gap) * 2 // 5))
+            name_w = max(16, rem_w - gap - model_w)
+        else:
+            model_w = 0
+            name_w = rem_w
+
+        hdr_parts = [
+            " " * prefix_w,
+            f"{muted}{_clip_pad('CODE', code_w)}{ANSI_RESET}",
+            " " * gap,
+            f"{muted}{_clip_pad('GROUP', grp_w)}{ANSI_RESET}",
+            " " * gap,
+            f"{muted}{_clip_pad('NAME', name_w)}{ANSI_RESET}",
+        ]
+        if model_w:
+            hdr_parts.extend([" " * gap, f"{muted}{_clip_pad('MODEL', model_w)}{ANSI_RESET}"])
+        if plc_w:
+            hdr_parts.extend(
+                [
+                    " " * gap,
+                    f"{muted}{_clip_pad('VRAM', 4, right=True)}   {_clip_pad('PLACEMENT', plc_w)}{ANSI_RESET}",
+                ]
+            )
+        body.append(_pad("".join(hdr_parts), inner_w))
         body.append(_pad(f"{muted}{'─' * inner_w}{ANSI_RESET}", inner_w))
 
         self.catalog_index = max(0, min(self.catalog_index, max(0, len(filtered) - 1)))
-        list_budget = max(4, max_body_rows - 3 - len(group_lines))
+        list_budget = max(4, max_body_rows - 4 - len(group_lines))
         if self.catalog_index < self.catalog_scroll:
             self.catalog_scroll = self.catalog_index
         elif self.catalog_index >= self.catalog_scroll + list_budget:
@@ -745,20 +903,44 @@ class RomGeniePanel:
             for offset, cheat in enumerate(window):
                 idx = self.catalog_scroll + offset
                 selected = cat_active and idx == self.catalog_index
+                is_active = cheat.code == active_code
                 ptr = f"{ANSI_BOLD}{red}▸{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if selected else " "
-                star = f"{ok}★{ANSI_RESET}" if cheat.code == active_code else f"{muted}·{ANSI_RESET}"
-                sz = f"{cheat.size_gb:.0f}G · " if cheat.size_gb >= 1.0 else ""
-                row = (
-                    f"{ptr} {star} {ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
-                    f"{cream}{cheat.name}{ANSI_RESET}  "
-                    f"{muted}[{cheat.group}]  {sz}{cheat.placement.label}{ANSI_RESET}"
-                )
-                body.append(_pad(row, inner_w))
+                if cheat.favorite and is_active:
+                    marks = f"{ANSI_BOLD}{warn}★{ANSI_NORMAL_INTENSITY}{ok}▶{ANSI_RESET}"
+                elif cheat.favorite:
+                    marks = f"{ANSI_BOLD}{warn}★{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
+                elif is_active:
+                    marks = f"{ok}▶{ANSI_RESET} "
+                else:
+                    marks = f"{muted}·{ANSI_RESET} "
 
+                code_col = f"{ANSI_BOLD}{blue}{_clip_pad(cheat.code, code_w)}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+                grp_col = f"{muted}{_clip_pad(f'[{cheat.group}]', grp_w)}{ANSI_RESET}"
+                name_sgr = f"{ANSI_BOLD}{cream}" if selected else cream
+                name_col = f"{name_sgr}{_clip_pad(cheat.name, name_w)}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+
+                parts = [f"{ptr} {marks} ", code_col, " " * gap, grp_col, " " * gap, name_col]
+                if model_w:
+                    m_txt = cheat.primary_model_name
+                    if m_txt and len(cheat.models) > 1:
+                        suffix = f" (+{len(cheat.models) - 1})"
+                        if visual_cell_width(m_txt) + len(suffix) <= model_w:
+                            m_txt = f"{m_txt}{suffix}"
+                    parts.extend([" " * gap, f"{muted}{_clip_pad(m_txt or '—', model_w)}{ANSI_RESET}"])
+                if plc_w:
+                    if cheat.size_gb >= 1.0:
+                        vram_txt = f"{_clip_pad(f'{cheat.size_gb:.0f}G', 4, right=True)} · "
+                    else:
+                        vram_txt = " " * vram_w
+                    plc_txt = _clip_pad(cheat.placement.label, plc_w)
+                    parts.extend([" " * gap, f"{muted}{vram_txt}{plc_txt}{ANSI_RESET}"])
+                body.append(_pad("".join(parts), inner_w))
+
+        fav_part = f" · ★ {fav_total}" if fav_total else ""
         title = (
-            f"CHEAT CODE CATALOG ({len(filtered)}/{len(all_codes)}) · FOCUS"
+            f"CHEAT CODE CATALOG ({len(filtered)}/{len(all_codes)}{fav_part}) · FOCUS"
             if cat_active
-            else f"CHEAT CODE CATALOG ({len(filtered)}/{len(all_codes)})"
+            else f"CHEAT CODE CATALOG ({len(filtered)}/{len(all_codes)}{fav_part})"
         )
         return _bento_box("覧", title, body, box_w, active=cat_active)
 
@@ -805,7 +987,7 @@ class RomGeniePanel:
 
         ws_body: list[str] = [
             _pad(
-                f"{muted}Configure per-cart {cream}Cheat Codes{muted}, Spark/5060 Ti placement & VRAM checks ({cream}Tab{muted} catalog){ANSI_RESET}",
+                f"{muted}Configure per-cart {cream}Cheat Codes{muted}, Spark/5060 Ti placement & VRAM checks ({cream}Shift+Tab{muted} catalog){ANSI_RESET}",
                 inner_w,
             ),
             "",

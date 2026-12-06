@@ -703,6 +703,8 @@ def cartridge_to_toml(spec: CartridgeSpec) -> str:
                 lines.append(f"min_app_version = {_toml_str(cheat.min_app_version)}")
             if cheat.size_gb > 0:
                 lines.append(f"size_gb = {cheat.size_gb}")
+            if cheat.favorite:
+                lines.append("favorite = true")
             plc = cheat.placement
             plc_parts = [
                 f"mode = {_toml_str(plc.mode)}",
@@ -908,6 +910,7 @@ def cartridge_from_toml(text: str, *, builtin: bool = False) -> CartridgeSpec:
                     settings=settings_pairs,
                     agent_interface=agent_iface,
                     placement=plc,
+                    favorite=bool(entry.get("favorite", False)),
                 )
             )
 

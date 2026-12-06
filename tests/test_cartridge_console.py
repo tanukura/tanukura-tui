@@ -631,8 +631,8 @@ def test_tui_config_panel_finishes_bento_spacing_and_tensor_dashboard_controls()
         assert panel.handle_key("right") == "edit"
         assert panel.current_state()["bento_spacing"] == "relaxed"
 
-        # 2. Tab jumps cleanly to the `TENSOR DASHBOARD` section: toggle Legend + disable & reorder Bentos!
-        assert panel.handle_key("tab") == "nav"
+        # 2. Shift+Tab jumps cleanly to the `TENSOR DASHBOARD` section: toggle Legend + disable & reorder Bentos!
+        assert panel.handle_key("shift-tab") == "nav"
         cur_fields = panel._fields()
         assert cur_fields[panel.cursor].key == "tensor_legend"
         assert is_tensor_legend_enabled() is True
@@ -776,3 +776,134 @@ def test_comfyui_cartridge_cannot_be_deleted(tmp_path) -> None:
     assert "Cannot delete built-in" in emu.status_message
     assert lib.get("easel-comfyui") is not None
     assert comfy_file.is_file()
+
+
+def test_catalog_columns_alphabetical_sort_and_alt_f_favorites(tmp_path) -> None:
+    """Catalog sorts alphabetically by Group->Name, aligns columns, and Alt+F pins & persists favorites."""
+    from tanukura_tui.cartridge import builtin_easel_comfyui
+    from tanukura_tui.rom_genie import group_cheat_codes, search_cheat_codes
+
+    lib = CartridgeLibrary(tmp_path)
+    comfy = builtin_easel_comfyui()
+    lib.save(comfy)
+
+    # 1. Groups and filtered catalog are strictly alphabetical by Group then Name
+    groups = [g for g, _ in group_cheat_codes(comfy.cheat_codes)]
+    assert groups == sorted(groups, key=str.lower)
+
+    ordered = search_cheat_codes(comfy.cheat_codes)
+    keys = [(c.group.lower(), c.name.lower(), c.code.lower()) for c in ordered]
+    assert keys == sorted(keys)
+
+    # 2. Alt+F toggles favorites, pins them at the top (still alphabetical by Group -> Name), and persists to TOML
+    panel = RomGeniePanel(library=lib)
+    panel.selected_cart_id = comfy.cart_id
+    panel.focused = True
+    panel.focus_zone = "catalog"
+
+    video_cheat = next(c for c in ordered if c.group == "Video")
+    audio_cheat = next(c for c in ordered if c.group == "Audio")
+
+    # Favorite a Video template first via "alt-f", then an Audio template via "\x1bf"
+    panel.catalog_index = ordered.index(video_cheat)
+    assert panel.handle_key("alt-f") == "select"
+    assert "FAVORITED" in panel.status_message
+
+    after_one = panel.filtered_cheats(lib.get(comfy.cart_id))
+    assert after_one[0].code == video_cheat.code
+    assert after_one[0].favorite is True
+
+    panel.catalog_index = next(i for i, c in enumerate(after_one) if c.code == audio_cheat.code)
+    assert panel.handle_key("\x1bf") == "select"
+
+    # Both favorites sit at the top, ordered alphabetically by Group (Audio before Video)!
+    after_two = panel.filtered_cheats(lib.get(comfy.cart_id))
+    assert [c.code for c in after_two[:2]] == [audio_cheat.code, video_cheat.code]
+    assert all(c.favorite for c in after_two[:2])
+    assert not any(c.favorite for c in after_two[2:])
+
+    # Non-favorites below remain strictly alphabetical by Group -> Name
+    rest_keys = [(c.group.lower(), c.name.lower(), c.code.lower()) for c in after_two[2:]]
+    assert rest_keys == sorted(rest_keys)
+
+    # FAVS filter pill appears and returns only the 2 favorites in alphabetical group order
+    assert "FAVS" in panel.available_groups(lib.get(comfy.cart_id))
+    panel.group_filter = "FAVS"
+    fav_only = panel.filtered_cheats(lib.get(comfy.cart_id))
+    assert [c.code for c in fav_only] == [audio_cheat.code, video_cheat.code]
+    panel.group_filter = "ALL"
+
+    # Favorites persist to easel-comfyui.cart.toml and survive CartridgeLibrary.reload()
+    reloaded_lib = CartridgeLibrary(tmp_path)
+    reloaded = reloaded_lib.get(comfy.cart_id)
+    assert reloaded is not None
+    assert reloaded.cheat_by_code(audio_cheat.code).favorite is True
+    assert reloaded.cheat_by_code(video_cheat.code).favorite is True
+
+    # 3. Rendered catalog shows aligned CODE / GROUP / NAME / MODEL / VRAM / PLACEMENT columns
+    lines = [_strip(ln) for ln in panel.render(150, 48)]
+    hdr_idx = next((i for i, ln in enumerate(lines) if "CODE" in ln and "GROUP" in ln and "NAME" in ln and "PLACEMENT" in ln), -1)
+    assert hdr_idx >= 0
+    header_line = lines[hdr_idx]
+    assert "MODEL" in header_line and "VRAM" in header_line
+
+    # Data rows below the catalog header align `[Group]` and placement to the exact same column across varying names
+    catalog_rows = lines[hdr_idx + 2 :]
+    data_rows = [ln for ln in catalog_rows if "[" in ln and "]" in ln and ("5060 Ti" in ln or "Spark" in ln)]
+    assert len(data_rows) >= 4
+    grp_cols = {ln.index("[") for ln in data_rows}
+    plc_cols = {ln.index("5060 Ti") for ln in data_rows if "5060 Ti" in ln}
+    assert len(grp_cols) == 1, f"GROUP column drifted across rows: {grp_cols}"
+    assert len(plc_cols) == 1, f"PLACEMENT column drifted across rows: {plc_cols}"
+
+
+def test_cross_bento_arrows_and_shift_tab_across_panels(tmp_path) -> None:
+    """Up/Down flows seamlessly across bento boxes and Shift+Tab jumps between bentos on every tab."""
+    from tanukura_tui.cartridge import builtin_easel_comfyui
+
+    lib = CartridgeLibrary(tmp_path)
+    comfy = builtin_easel_comfyui()
+    lib.save(comfy)
+
+    # 1. ROM GENIE: Down from bottom of Workshop crosses into Catalog row 0; Up from Catalog row 0 returns; Shift+Tab jumps!
+    rg = RomGeniePanel(library=lib)
+    rg.selected_cart_id = comfy.cart_id
+    rg.focused = True
+    rg.focus_zone = "workshop"
+    fields = rg._fields()
+    rg.cursor = len(fields) - 1
+    assert rg.handle_key("down") == "nav"
+    assert rg.focus_zone == "catalog"
+    assert rg.catalog_index == 0
+    assert rg.handle_key("up") == "nav"
+    assert rg.focus_zone == "workshop"
+    assert rg.cursor == len(fields) - 1
+    assert rg.handle_key("shift-tab") == "nav"
+    assert rg.focus_zone == "catalog"
+    assert rg.handle_key("shift-tab") == "nav"
+    assert rg.focus_zone == "workshop"
+
+    # 2. TTS ConsoleDeck: Down past MENU crosses into inline ROM GENIE cheats; Up returns; Shift+Tab jumps!
+    deck = ConsoleDeckState(library=lib)
+    deck.insert(comfy)
+    deck.focused = True
+    deck.focus_zone = "menu"
+    deck.main_index = len(deck.main_items()) - 1
+    assert deck.handle_key("down") == "nav"
+    assert deck.focus_zone == "cheats"
+    assert deck.cheat_index == 0
+    assert deck.handle_key("up") == "nav"
+    assert deck.focus_zone == "menu"
+    assert deck.handle_key("shift-tab") == "nav"
+    assert deck.focus_zone == "cheats"
+    assert deck.handle_key("shift-tab") == "nav"
+    assert deck.focus_zone == "menu"
+
+    # 3. EMULATOR: Shift+Tab jumps directly between top form fields and bottom action bar!
+    emu = EmulatorPanel(lib)
+    emu.focused = True
+    emu.cursor = 0
+    assert emu.handle_key("shift-tab") == "nav"
+    assert emu._fields()[emu.cursor].kind == "action"
+    assert emu.handle_key("shift-tab") == "nav"
+    assert emu.cursor == 0

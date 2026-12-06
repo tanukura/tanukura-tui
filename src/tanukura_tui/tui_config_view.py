@@ -121,7 +121,7 @@ class TuiConfigPanel:
         self._clock = clock
         self.focused: bool = False
         self.cursor: int = 0
-        self.status_message: str = "Press alt+m to customize look, theme, background & shader motion"
+        self.status_message: str = "Press alt+t to focus · Tab tabs · Shift+Tab bento · ↑/↓ move"
 
     def current_state(self) -> dict[str, Any]:
         """Snapshot of the active appearance settings suitable for host persistence."""
@@ -385,7 +385,7 @@ class TuiConfigPanel:
         self.cursor = max(0, min(self.cursor, len(fields) - 1))
         cur = fields[self.cursor]
 
-        if k == "tab":
+        if k in ("shift-tab", "backtab", "s-tab", "\x1b[z"):
             target_sec = "tensor" if cur.section == "appearance" else "appearance"
             for idx, fld in enumerate(fields):
                 if fld.section == target_sec:
@@ -459,7 +459,7 @@ class TuiConfigPanel:
             "",
             _pad(f"{ANSI_BOLD}{red}QUICK KEYS{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w),
             _pad(f"{cream}←/→{ANSI_RESET}   {red}cycle / reorder{ANSI_RESET}", inner_w),
-            _pad(f"{cream}tab{ANSI_RESET}   {red}switch section{ANSI_RESET}", inner_w),
+            _pad(f"{cream}shift+tab{ANSI_RESET} {red}switch bento{ANSI_RESET}", inner_w),
             _pad(f"{cream}a{ANSI_RESET}     {red}toggle animation{ANSI_RESET}", inner_w),
         ]
         if bg.id == "seigaiha":
@@ -512,7 +512,7 @@ class TuiConfigPanel:
             "",
         ]
         tensor_body: list[str] = [
-            _pad(f"{muted}Toggle & reorder {cream}TENSOR{muted} Bentos ({cream}Enter{muted} on/off · {cream}←/→{muted} move · {cream}Tab{muted} section){ANSI_RESET}", inner_w),
+            _pad(f"{muted}Toggle & reorder {cream}TENSOR{muted} Bentos ({cream}Enter{muted} on/off · {cream}←/→{muted} move · {cream}Shift+Tab{muted} bento){ANSI_RESET}", inner_w),
             "",
         ]
         lbl_w = min(22, max(20, inner_w // 4))

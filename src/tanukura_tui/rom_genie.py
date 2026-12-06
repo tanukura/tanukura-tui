@@ -65,6 +65,7 @@ __all__ = [
     "placement_preset",
     "samurai_bridge_agent_interface",
     "search_cheat_codes",
+    "sort_cheat_codes",
 ]
 
 ICONIC_GENIE_HALF_WORDS: tuple[str, ...] = (
@@ -537,6 +538,7 @@ class CheatCode:
     settings: tuple[tuple[str, str], ...] = ()
     agent_interface: CheatAgentInterface = field(default_factory=CheatAgentInterface)
     placement: CheatComputePlacement = field(default_factory=CheatComputePlacement)
+    favorite: bool = False
 
     def __post_init__(self) -> None:
         norm = normalize_cheat_hex_code(self.code)
@@ -563,6 +565,7 @@ class CheatCode:
         else:
             pairs = tuple((str(k), str(v)) for k, v in self.settings)
         object.__setattr__(self, "settings", pairs)
+        object.__setattr__(self, "favorite", bool(self.favorite))
 
     def settings_dict(self) -> dict[str, str]:
         return dict(self.settings)
@@ -571,11 +574,24 @@ class CheatCode:
     def required_model_paths(self) -> tuple[str, ...]:
         return tuple(m.rel_path for m in self.models if m.rel_path)
 
+    @property
+    def primary_model_name(self) -> str:
+        """Short filename of the primary model dependency, or empty string when none."""
+        if not self.models:
+            return ""
+        raw = self.models[0].name.strip()
+        if not raw:
+            return ""
+        return Path(raw).name
+
     def with_placement(self, placement: CheatComputePlacement) -> CheatCode:
         iface = self.agent_interface
         if iface.protocol == "comfyui-http+mcp":
             iface = comfyui_local_agent_interface(placement)
         return replace(self, placement=placement, agent_interface=iface)
+
+    def with_favorite(self, favorite: bool) -> CheatCode:
+        return replace(self, favorite=bool(favorite))
 
 
 def parse_comfyui_workflow_json(
@@ -842,16 +858,28 @@ def default_cheat_codes_for_application(application: str, *, cart_id: str = "") 
     return ()
 
 
+def sort_cheat_codes(codes: Sequence[CheatCode]) -> list[CheatCode]:
+    """Order Cheat Codes with favorites pinned at the top, alphabetically by group then name."""
+    return sorted(
+        codes,
+        key=lambda c: (
+            0 if c.favorite else 1,
+            (c.group or "General").lower(),
+            (c.name or "").lower(),
+            (c.code or "").lower(),
+        ),
+    )
+
+
 def group_cheat_codes(codes: Sequence[CheatCode]) -> list[tuple[str, list[CheatCode]]]:
-    """Group Cheat Codes by category while preserving canonical group order."""
+    """Group Cheat Codes alphabetically by category, with favorites pinned first inside each group."""
     buckets: dict[str, list[CheatCode]] = {}
     for item in codes:
         grp = item.group or "General"
         buckets.setdefault(grp, []).append(item)
 
-    preferred = {name: idx for idx, name in enumerate(COMFYUI_GROUPS)}
-    ordered_keys = sorted(buckets.keys(), key=lambda g: (preferred.get(g, 999), g.lower()))
-    return [(k, buckets[k]) for k in ordered_keys]
+    ordered_keys = sorted(buckets.keys(), key=lambda g: g.lower())
+    return [(k, sort_cheat_codes(buckets[k])) for k in ordered_keys]
 
 
 def search_cheat_codes(
@@ -860,12 +888,15 @@ def search_cheat_codes(
     *,
     group: str = "",
 ) -> list[CheatCode]:
-    """Filter Cheat Codes by optional group and case-insensitive search substring."""
+    """Filter Cheat Codes by optional group (`ALL`, `FAVS`, or group name) and case-insensitive substring."""
     q = (query or "").strip().lower()
     g = (group or "").strip().lower()
     out: list[CheatCode] = []
     for item in codes:
-        if g and g != "all" and item.group.lower() != g:
+        if g in ("favs", "favorites", "★ favs"):
+            if not item.favorite:
+                continue
+        elif g and g != "all" and item.group.lower() != g:
             continue
         if q:
             haystack = " ".join(
@@ -887,4 +918,4 @@ def search_cheat_codes(
             if q not in haystack:
                 continue
         out.append(item)
-    return out
+    return sort_cheat_codes(out)

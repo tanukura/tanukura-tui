@@ -318,8 +318,38 @@ class ConsoleDeckState:
     def available_cheat_groups(self) -> list[str]:
         if self.inserted is None or not self.inserted.cheat_codes:
             return ["ALL"]
+        base = ["ALL"]
+        if any(c.favorite for c in self.inserted.cheat_codes):
+            base.append("FAVS")
         grouped = group_cheat_codes(self.inserted.cheat_codes)
-        return ["ALL", *[grp for grp, _ in grouped]]
+        return [*base, *[grp for grp, _ in grouped]]
+
+    def toggle_favorite_cheat(self, code: str) -> CheatCode | None:
+        """Toggle `favorite` on one Cheat Code of the inserted cartridge and persist to TOML."""
+        if self.inserted is None:
+            return None
+        target = self.inserted.cheat_by_code(code)
+        if target is None:
+            return None
+        updated_cheat = target.with_favorite(not target.favorite)
+        updated = self.inserted.with_updated_cheat(updated_cheat, activate=False)
+        self.inserted = updated
+        try:
+            self.library.save(updated)
+        except OSError:
+            pass
+        if self.cheat_group == "FAVS" and not any(c.favorite for c in updated.cheat_codes):
+            self.cheat_group = "ALL"
+        refreshed = self.filtered_cheats()
+        for idx, item in enumerate(refreshed):
+            if item.code == updated_cheat.code:
+                self.cheat_index = idx
+                break
+        if updated_cheat.favorite:
+            self.cheat_status = f"★ FAVORITED {updated_cheat.code} · {updated_cheat.name}"
+        else:
+            self.cheat_status = f"Unfavorited {updated_cheat.code} · {updated_cheat.name}"
+        return updated_cheat
 
     def filtered_cheats(self) -> list[CheatCode]:
         if self.inserted is None:
@@ -412,6 +442,18 @@ class ConsoleDeckState:
                 return "edit"
             return "noop"
 
+        if k in ("alt-f", "alt+f", "m-f", "meta+f", "\x1bf"):
+            items = self.filtered_cheats()
+            if 0 <= self.cheat_index < len(items):
+                toggled = self.toggle_favorite_cheat(items[self.cheat_index].code)
+                return "select" if toggled is not None else "noop"
+            return "noop"
+
+        if k in ("shift-tab", "backtab", "s-tab", "\x1b[z"):
+            self.focus_zone = "menu"
+            self.menu_view = "main"
+            return "nav"
+
         if k in ("escape", "esc"):
             self.focus_zone = "menu"
             return "menu-back"
@@ -427,7 +469,7 @@ class ConsoleDeckState:
             self.cheat_index = 0
             self.cheat_scroll = 0
             return "nav"
-        if k in ("right", "tab") and len(groups) > 1:
+        if k == "right" and len(groups) > 1:
             idx = groups.index(self.cheat_group) if self.cheat_group in groups else 0
             self.cheat_group = groups[(idx + 1) % len(groups)]
             self.cheat_index = 0
@@ -438,10 +480,20 @@ class ConsoleDeckState:
         # Extra trailing slots: `+ NEW CHEAT CODE` and `◀ BACK TO MENU`
         total = len(items) + 2
         if k in ("up", "k"):
-            self.cheat_index = (self.cheat_index - 1) % total
+            if self.cheat_index > 0:
+                self.cheat_index -= 1
+            else:
+                self.focus_zone = "menu"
+                self.menu_view = "main"
+                self.main_index = max(0, len(self.main_items()) - 1)
             return "nav"
         if k in ("down", "j"):
-            self.cheat_index = (self.cheat_index + 1) % total
+            if self.cheat_index < total - 1:
+                self.cheat_index += 1
+            else:
+                self.focus_zone = "menu"
+                self.menu_view = "main"
+                self.main_index = 0
             return "nav"
         if k in ("enter", "return", " "):
             if self.cheat_index < len(items):
@@ -476,6 +528,11 @@ class ConsoleDeckState:
             self.focused = False
             return "unfocus"
 
+        if k in ("shift-tab", "backtab", "s-tab", "\x1b[z") and self.inserted is not None:
+            self.menu_view = "main"
+            self.focus_zone = "cheats"
+            return "nav"
+
         if k == "/" and self.inserted is not None:
             self.focus_zone = "cheats"
             self.cheat_search_active = True
@@ -508,10 +565,23 @@ class ConsoleDeckState:
         if k in ("left", "right") and items[self.main_index][0] == "cartridges":
             return "inserted" if self.cycle_cartridge(-1 if k == "left" else 1) is not None else "noop"
         if k in ("up", "k"):
-            self.main_index = (self.main_index - 1) % len(items)
+            if self.main_index > 0:
+                self.main_index -= 1
+            elif self.inserted is not None:
+                self.focus_zone = "cheats"
+                self.cheat_index = len(self.filtered_cheats()) + 1
+            else:
+                self.main_index = len(items) - 1
             return "nav"
         if k in ("down", "j"):
-            self.main_index = (self.main_index + 1) % len(items)
+            if self.main_index < len(items) - 1:
+                self.main_index += 1
+            elif self.inserted is not None:
+                self.focus_zone = "cheats"
+                self.cheat_index = 0
+                self.cheat_scroll = 0
+            else:
+                self.main_index = 0
             return "nav"
         if k in ("enter", "return", " ", "right"):
             action_id, _, enabled = items[self.main_index]
@@ -713,7 +783,7 @@ def _build_recipe_panel(state: ConsoleDeckState, col_w: int) -> list[str]:
             _pad(f"{muted}No recipe cartridge seated.{ANSI_RESET}", w),
             "",
             _head("HOW TO LAUNCH"),
-            _pad(f"{cream}1.{ANSI_RESET} {muted}Press {cream}alt+m{muted} to focus MENU{ANSI_RESET}", w),
+            _pad(f"{cream}1.{ANSI_RESET} {muted}Press {cream}alt+t{muted} to focus drawer{ANSI_RESET}", w),
             _pad(f"{cream}2.{ANSI_RESET} {muted}Open {cream}CARTRIDGES{muted} → select cart{ANSI_RESET}", w),
             _pad(f"{cream}3.{ANSI_RESET} {muted}Pick a {blue}Cheat Code{muted} in ROM Genie{ANSI_RESET}", w),
             _pad(f"{cream}4.{ANSI_RESET} {muted}Select {cream}BOOT{muted} to power on stack{ANSI_RESET}", w),
@@ -972,19 +1042,30 @@ def render_cheat_browser(state: ConsoleDeckState, box_w: int, *, max_body_rows: 
     body.append(_pad(f"{search_lbl}  [ {q_display} ]", inner_w))
 
     # Row 2+: Category groups pill strip (wrapped cleanly so every group is visible)
+    warn = default_role_sgr("warn")
+    fav_total = sum(1 for c in all_codes if c.favorite)
     pills: list[tuple[str, int]] = []
     for grp in groups:
-        cnt = len(all_codes) if grp == "ALL" else sum(1 for c in all_codes if c.group == grp)
-        lbl = f"{grp} ({cnt})"
-        if grp == state.cheat_group:
-            pills.append((f"{ANSI_BOLD}{blue}[{lbl}]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", visual_cell_width(f"[{lbl}]")))
+        if grp == "ALL":
+            cnt = len(all_codes)
+            lbl = f"ALL ({cnt})"
+        elif grp == "FAVS":
+            cnt = fav_total
+            lbl = f"★ FAVS ({cnt})"
         else:
-            pills.append((f"{muted}{lbl}{ANSI_RESET}", visual_cell_width(lbl)))
+            cnt = sum(1 for c in all_codes if c.group == grp)
+            lbl = f"{grp} ({cnt})"
+        if grp == state.cheat_group:
+            pill_sgr = warn if grp == "FAVS" else blue
+            pills.append((f"{ANSI_BOLD}{pill_sgr}[{lbl}]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", visual_cell_width(f"[{lbl}]")))
+        else:
+            pill_sgr = warn if grp == "FAVS" else muted
+            pills.append((f"{pill_sgr}{lbl}{ANSI_RESET}", visual_cell_width(lbl)))
     group_lines = _wrap_group_pills(pills, inner_w, prefix_styled=f"{muted}GROUPS{ANSI_RESET}  ", prefix_w=8)
     body.extend(group_lines)
     body.append(_pad(f"{muted}{'─' * inner_w}{ANSI_RESET}", inner_w))
 
-    # Rows 3+: Filtered Cheat Codes list (with inline group tag, hex code in blue, models & API/MCP badge)
+    # Rows 3+: Filtered Cheat Codes list (aligned columns: CODE, GROUP, NAME, deps)
     filtered = state.filtered_cheats()
     total_selectable = len(filtered) + 2  # + NEW CHEAT CODE, + BACK TO MENU
     state.cheat_index = max(0, min(state.cheat_index, max(0, total_selectable - 1)))
@@ -995,23 +1076,45 @@ def render_cheat_browser(state: ConsoleDeckState, box_w: int, *, max_body_rows: 
     elif state.cheat_index >= state.cheat_scroll + list_rows_budget:
         state.cheat_scroll = state.cheat_index - list_rows_budget + 1
 
+    max_grp_w = max((visual_cell_width(f"[{c.group}]") for c in all_codes), default=9)
+    grp_w = min(18 if inner_w >= 72 else 12, max(10, max_grp_w))
+    dep_w = 14 if inner_w >= 80 else 0
+    name_w = max(12, inner_w - (5 + 9 + 2 + grp_w + 2 + (2 + dep_w if dep_w else 0)))
+
+    def _clip(txt: str, width: int) -> str:
+        vw = visual_cell_width(txt)
+        if vw > width:
+            txt = truncate_ansi_cells(txt, max(1, width - 1)) + "…"
+            vw = visual_cell_width(txt)
+        return txt + " " * max(0, width - vw)
+
     active_code = spec.active_cheat_code
     entries: list[tuple[str, str]] = []
     for cheat in filtered:
         is_active = cheat.code == active_code
-        star = f"{ok}★{ANSI_RESET}" if is_active else f"{muted}·{ANSI_RESET}"
-        grp_tag = f"{muted}[{cheat.group}]{ANSI_RESET}"
-        dep_bits: list[str] = []
-        if cheat.models:
-            dep_bits.append(f"{len(cheat.models)}m")
-        if cheat.custom_nodes:
-            dep_bits.append(f"{len(cheat.custom_nodes)}cn")
-        if cheat.agent_interface.api_base:
-            dep_bits.append("API")
-        if cheat.agent_interface.mcp_command:
-            dep_bits.append("MCP")
-        dep_str = f" {muted}({' '.join(dep_bits)}){ANSI_RESET}" if dep_bits else ""
-        entries.append((cheat.code, f"{star} {ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  {cream}{cheat.name}{ANSI_RESET}  {grp_tag}{dep_str}"))
+        if cheat.favorite and is_active:
+            marks = f"{ANSI_BOLD}{warn}★{ANSI_NORMAL_INTENSITY}{ok}▶{ANSI_RESET}"
+        elif cheat.favorite:
+            marks = f"{ANSI_BOLD}{warn}★{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
+        elif is_active:
+            marks = f"{ok}▶{ANSI_RESET} "
+        else:
+            marks = f"{muted}·{ANSI_RESET} "
+        grp_tag = f"{muted}{_clip(f'[{cheat.group}]', grp_w)}{ANSI_RESET}"
+        name_txt = f"{cream}{_clip(cheat.name, name_w)}{ANSI_RESET}"
+        dep_part = ""
+        if dep_w:
+            dep_bits: list[str] = []
+            if cheat.models:
+                dep_bits.append(f"{len(cheat.models)}m")
+            if cheat.custom_nodes:
+                dep_bits.append(f"{len(cheat.custom_nodes)}cn")
+            if cheat.agent_interface.api_base:
+                dep_bits.append("API")
+            if cheat.agent_interface.mcp_command:
+                dep_bits.append("MCP")
+            dep_part = f"  {muted}{_clip(' '.join(dep_bits) or '—', dep_w)}{ANSI_RESET}"
+        entries.append((cheat.code, f"{marks} {ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  {grp_tag}  {name_txt}{dep_part}"))
 
     if state.cheat_creating:
         new_lbl = f"{ANSI_BOLD}{ok}+ NEW CHEAT NAME:{ANSI_NORMAL_INTENSITY}{ANSI_RESET} {ANSI_BOLD}{cream}{state.cheat_draft_name}{red}█{ANSI_NORMAL_INTENSITY}{ANSI_RESET} {muted}(Enter mints XXXX-XXXX){ANSI_RESET}"
@@ -1059,7 +1162,7 @@ def render_active_cart_callout(state: ConsoleDeckState | None, box_w: int) -> li
 
     if state is None or state.inserted is None:
         row = _pad(
-            f"{muted}○ NO CARTRIDGE SEATED  ·  open {cream}TTS{muted} tab (alt+y) to load a cartridge & ROM Genie Cheat Code{ANSI_RESET}",
+            f"{muted}○ NO CARTRIDGE SEATED  ·  press {cream}alt+t{muted} then {cream}Tab{muted} to open {cream}TTS{muted} and load a cartridge{ANSI_RESET}",
             inner_w,
         )
         return _bento_box("機", "ACTIVE CARTRIDGE", [row], box_w, active=False)

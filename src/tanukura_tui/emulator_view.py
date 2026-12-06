@@ -105,7 +105,7 @@ class EmulatorPanel:
 
         self.focused: bool = False
         self.cursor: int = 0
-        self.status_message: str = "Press alt+m to edit · ←/→ on SAVED CART to cycle existing cartridges"
+        self.status_message: str = "Press alt+t to focus · Tab tabs · ←/→ on SAVED CART to cycle cartridges"
         self.blasted_at: float = -10.0
 
         # Active saved cartridge ID (`""` means creating a brand-new cartridge).
@@ -513,7 +513,7 @@ class EmulatorPanel:
             self.preserve_warm_cluster = not self.preserve_warm_cluster
 
     def handle_key(self, key: str, data: str = "") -> str | None:
-        """Handle navigation, value cycling, text typing, blasting, and confirmed deletion while focused (`alt+m`)."""
+        """Handle navigation, value cycling, text typing, blasting, and confirmed deletion while focused (`alt+t`)."""
         k = (key or "").lower()
 
         # When delete confirmation is armed, intercept Y/Enter (confirm) and N/Esc (cancel) first!
@@ -537,6 +537,10 @@ class EmulatorPanel:
         self.cursor = max(0, min(self.cursor, len(fields) - 1))
         cur = fields[self.cursor]
 
+        if k in ("shift-tab", "backtab", "s-tab", "\x1b[z"):
+            first_action = next((i for i, f in enumerate(fields) if f.kind == "action"), 0)
+            self.cursor = 0 if cur.kind == "action" else first_action
+            return "nav"
         if k == "up":
             self.cursor = (self.cursor - 1) % len(fields)
             return "nav"
