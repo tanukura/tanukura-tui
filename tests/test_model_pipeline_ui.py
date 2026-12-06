@@ -57,7 +57,7 @@ def test_disk_volume_fits_and_system_storage_bento_renders() -> None:
     text = _plain(panel.render(120, 90))
     assert "SYSTEM & STORAGE" in text
     assert "380G free" in text
-    assert "model vault ready" in text
+    assert "vault ready" in text
     assert "24/64G" in text
 
     # Toggling system_storage off hides the Bento cleanly

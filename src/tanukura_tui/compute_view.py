@@ -1740,14 +1740,14 @@ def _system_storage_rows(view: ComputeView, width: int) -> list[str]:
         else:
             rows.append(_pad(f"{lbl} {free_sgr}{val_txt}{ANSI_RESET}", width))
         if vol.model_vault:
-            cap_note = f"{vol.used_gb:.0f}/{vol.total_gb:.0f}G used"
+            cap_note = f"{vol.used_gb:.0f}/{vol.total_gb:.0f}G"
             ready_txt = (
-                f"{ok}✓ model vault ready ({vol.free_label}){ANSI_RESET}"
+                f"{ok}✓ vault ready{ANSI_RESET}"
                 if vol.free_gb >= 20.0
-                else f"{warn}⚠ low vault headroom ({vol.free_label}){ANSI_RESET}"
+                else f"{warn}⚠ low headroom{ANSI_RESET}"
             )
-            path_part = f" {muted}{vol.path}{ANSI_RESET}" if vol.path else ""
-            rows.append(_pad(f"{' ' * (label_w + 1)}{ready_txt}  {cream}{cap_note}{ANSI_RESET}{path_part}", width))
+            path_part = f" · {muted}{vol.path}{ANSI_RESET}" if vol.path else ""
+            rows.append(_pad(f"{' ' * (label_w + 1)}{ready_txt} · {cream}{cap_note}{ANSI_RESET}{path_part}", width))
     return rows
 
 
