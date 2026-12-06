@@ -96,6 +96,7 @@ DEFAULT_TENSOR_BENTO_ORDER: tuple[str, ...] = (
     "utilization",
     "latency",
     "power_health",
+    "system_storage",
     "usage_cost",
 )
 TENSOR_BENTO_SPECS: dict[str, tuple[str, str]] = {
@@ -104,6 +105,7 @@ TENSOR_BENTO_SPECS: dict[str, tuple[str, str]] = {
     "utilization": ("波", "UTILIZATION"),
     "latency": ("速", "LATENCY & QUEUE"),
     "power_health": ("熱", "POWER & HEALTH"),
+    "system_storage": ("盤", "SYSTEM & STORAGE"),
     "usage_cost": ("金", "USAGE & COST"),
 }
 _TENSOR_BENTO_ORDER: list[str] = list(DEFAULT_TENSOR_BENTO_ORDER)

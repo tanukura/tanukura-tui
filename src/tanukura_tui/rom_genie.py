@@ -50,6 +50,8 @@ __all__ = [
     "CheatComputePlacement",
     "CheatModelDep",
     "HostModelAudit",
+    "ModelPipelinePlan",
+    "ModelResolutionItem",
     "builtin_comfyui_cheat_codes",
     "builtin_forma_cheat_codes",
     "builtin_samurai_cheat_codes",
@@ -360,6 +362,61 @@ class HostModelAudit:
             extra = f" +{len(self.missing) - 2} more" if len(self.missing) > 2 else ""
             return f"⚠ MISSING on {self.display_host} ({self.present}/{self.total}): {shown}{extra}"
         return f"✓ {self.display_host}: {self.present}/{self.total} models ready"
+
+
+@dataclass(frozen=True)
+class ModelResolutionItem:
+    """One model dependency's state across ComfyUI -> model-mapper Vault -> HF download -> cipher-crest."""
+
+    dep: CheatModelDep
+    status: str = "missing"  # linked | newly_linked | missing | downloaded_verified | hash_mismatch | insufficient_space | error
+    target_path: str = ""
+    vault_path: str = ""
+    expected_sha256: str = ""
+    actual_sha256: str = ""
+    size_gb: float = 0.0
+    message: str = ""
+
+    @property
+    def needs_download(self) -> bool:
+        return self.status == "missing"
+
+    @property
+    def is_ready(self) -> bool:
+        return self.status in ("linked", "newly_linked", "downloaded_verified")
+
+
+@dataclass(frozen=True)
+class ModelPipelinePlan:
+    """Result of checking a Cheat Code through `model-mapper`, Disk Space check, and `cipher-crest`."""
+
+    cart_id: str
+    cheat_code: str
+    comfyui_models_dir: str = ""
+    vault_root: str = ""
+    vault_free_gb: float = 0.0
+    vault_total_gb: float = 0.0
+    required_download_gb: float = 0.0
+    headroom_gb: float = 2.0
+    has_disk_space: bool = True
+    items: tuple[ModelResolutionItem, ...] = ()
+    summary: str = ""
+
+    @property
+    def missing_items(self) -> tuple[ModelResolutionItem, ...]:
+        return tuple(i for i in self.items if i.needs_download)
+
+    @property
+    def newly_linked_count(self) -> int:
+        return sum(1 for i in self.items if i.status == "newly_linked")
+
+    @property
+    def ready_count(self) -> int:
+        return sum(1 for i in self.items if i.is_ready)
+
+    @property
+    def needs_user_download_confirm(self) -> bool:
+        return bool(self.missing_items) and self.has_disk_space
 
 
 @dataclass(frozen=True)

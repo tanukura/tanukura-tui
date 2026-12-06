@@ -27,6 +27,7 @@ __all__ = [
     "ComputeSample",
     "ComputeSource",
     "ComputeView",
+    "DiskVolume",
     "clamp_percent",
 ]
 
@@ -154,6 +155,55 @@ class ComputeDevice:
 
 
 @dataclass(frozen=True)
+class DiskVolume:
+    """One host storage volume / model vault reading (pure data model, zero hardware I/O)."""
+
+    mount: str
+    label: str = ""
+    path: str = ""
+    used_gb: float = 0.0
+    free_gb: float = 0.0
+    total_gb: float = 0.0
+    model_vault: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "mount", str(self.mount or "").strip())
+        object.__setattr__(self, "label", str(self.label or "").strip())
+        object.__setattr__(self, "path", str(self.path or "").strip())
+        used = max(0.0, float(self.used_gb or 0.0))
+        free = max(0.0, float(self.free_gb or 0.0))
+        total = max(0.0, float(self.total_gb or 0.0))
+        if total <= 0.0 and (used > 0.0 or free > 0.0):
+            total = used + free
+        object.__setattr__(self, "used_gb", used)
+        object.__setattr__(self, "free_gb", free)
+        object.__setattr__(self, "total_gb", total)
+        object.__setattr__(self, "model_vault", bool(self.model_vault))
+
+    @property
+    def used_ratio(self) -> float:
+        if self.total_gb <= 0.0:
+            return 0.0
+        return _clamp(self.used_gb / self.total_gb, 0.0, 1.0)
+
+    @property
+    def used_pct(self) -> float:
+        return self.used_ratio * 100.0
+
+    @property
+    def free_label(self) -> str:
+        if self.free_gb >= 1024.0:
+            return f"{self.free_gb / 1024.0:.2f}T free"
+        if self.free_gb >= 100.0:
+            return f"{self.free_gb:.0f}G free"
+        return f"{self.free_gb:.1f}G free"
+
+    def fits(self, required_gb: float, *, headroom_gb: float = 2.0) -> bool:
+        """True when this volume can safely hold `required_gb` plus `headroom_gb` safety buffer."""
+        return self.free_gb >= max(0.0, float(required_gb)) + max(0.0, float(headroom_gb))
+
+
+@dataclass(frozen=True)
 class ComputeSample:
     """One reading of the whole box: its devices plus the service, usage, and spend counters."""
 
@@ -195,9 +245,14 @@ class ComputeSample:
     cart_overall_tpot_ms: float = 0.0
     cart_sparks_turns: int = 0
     cart_local_turns: int = 0
+    disks: tuple[DiskVolume, ...] = ()
+    ram_used_gb: float = 0.0
+    ram_total_gb: float = 0.0
+    cpu_pct: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "devices", tuple(self.devices))
+        object.__setattr__(self, "disks", tuple(self.disks))
         object.__setattr__(self, "tokens_by_month", tuple(int(v) for v in self.tokens_by_month)[:12])
         object.__setattr__(
             self,
@@ -240,8 +295,11 @@ class ComputeSample:
             "cart_overall_decode_tps",
             "cart_overall_e2e_tps",
             "cart_overall_tpot_ms",
+            "ram_used_gb",
+            "ram_total_gb",
         ):
             object.__setattr__(self, field, max(0.0, float(getattr(self, field))))
+        object.__setattr__(self, "cpu_pct", clamp_percent(self.cpu_pct))
 
     @property
     def tokens_used(self) -> int:

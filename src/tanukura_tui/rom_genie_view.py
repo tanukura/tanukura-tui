@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 
 from tanukura_tui.canvas import default_role_sgr
 from tanukura_tui.cartridge import CartridgeLibrary, CartridgeSpec
+from tanukura_tui.compute import DiskVolume
 from tanukura_tui.compute_view import (
     BENTO_MAX_OUTER_WIDTH,
     LEGEND_GAP_COLS,
@@ -39,6 +40,7 @@ from tanukura_tui.rom_genie import (
     SPARK_ATTENTIONS,
     CheatCode,
     HostModelAudit,
+    ModelPipelinePlan,
     group_cheat_codes,
     placement_preset,
     search_cheat_codes,
@@ -77,6 +79,9 @@ class RomGeniePanel:
         library: CartridgeLibrary | None = None,
         audit_provider: Callable[[CartridgeSpec, CheatCode], tuple[HostModelAudit, ...]] | None = None,
         on_refresh_hosts: Callable[[], None] | None = None,
+        disk_provider: Callable[[], tuple[DiskVolume, ...]] | None = None,
+        on_resolve_models: Callable[[CartridgeSpec, CheatCode], ModelPipelinePlan] | None = None,
+        on_download_models: Callable[[CartridgeSpec, CheatCode, ModelPipelinePlan], str | ModelPipelinePlan | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.deck = deck
@@ -87,6 +92,9 @@ class RomGeniePanel:
         )
         self._audit_provider = audit_provider
         self._on_refresh_hosts = on_refresh_hosts
+        self._disk_provider = disk_provider
+        self._on_resolve_models = on_resolve_models
+        self._on_download_models = on_download_models
         self._clock = clock
 
         self.focused: bool = False
@@ -102,9 +110,11 @@ class RomGeniePanel:
         self.catalog_index: int = 0
         self.catalog_scroll: int = 0
 
-        # Inline new Cheat Code creation
+        # Inline new Cheat Code creation & download confirmation state
         self.creating: bool = False
         self.draft_name: str = ""
+        self.pending_download_plan: ModelPipelinePlan | None = None
+        self.last_pipeline_plan: ModelPipelinePlan | None = None
         self.status_message: str = "alt+m focus · Tab workshop/catalog · ←/→ placement · / search"
 
     # -- active cart & cheat resolution --------------------------------------
@@ -309,6 +319,14 @@ class RomGeniePanel:
         )
         apply_lbl = "★ APPLY & HOT-SWAP" if is_booted else "★ APPLY & ARM CHEAT"
         fields.append(_GenieField("apply", apply_lbl, "action", "save placement & activate"))
+        fields.append(
+            _GenieField(
+                "resolve_models",
+                "⛓ RESOLVE & LINK MODELS",
+                "action",
+                "model-mapper vault -> disk check -> cipher-crest",
+            )
+        )
         fields.append(_GenieField("new_cheat", "+ NEW CHEAT CODE", "action", "mint cart-unique XXXX-XXXX"))
         fields.append(_GenieField("refresh_hosts", "↻ AUDIT VRAM HOSTS", "action", "check 5060 Ti + spark-a + spark-b"))
         return fields
@@ -375,8 +393,62 @@ class RomGeniePanel:
             return "edit"
         return "noop"
 
+    def resolve_selected_models(self) -> ModelPipelinePlan | None:
+        """Run Stage 1 (`model-mapper` vault hard-link + disk space check) for the selected Cheat Code."""
+        cart = self._current_cart()
+        cheat = self._current_cheat(cart)
+        if cart is None or cheat is None:
+            self.status_message = "No Cheat Code selected to resolve"
+            return None
+        if self._on_resolve_models is None:
+            self.status_message = "model-mapper pipeline not attached"
+            return None
+        plan = self._on_resolve_models(cart, cheat)
+        self.last_pipeline_plan = plan
+        if plan.needs_user_download_confirm:
+            self.pending_download_plan = plan
+            self.status_message = (
+                f"CONFIRM DOWNLOAD {len(plan.missing_items)} model(s) (~{plan.required_download_gb:.1f}G) · "
+                f"{plan.vault_free_gb:.1f}G free · [Y/Enter] download+cipher-crest · [Esc/N] cancel"
+            )
+        else:
+            self.pending_download_plan = None
+            self.status_message = plan.summary or f"Resolved {plan.ready_count}/{len(plan.items)} models"
+        return plan
+
+    def confirm_pending_download(self) -> str:
+        """Execute Stage 2 (download -> `cipher-crest` SHA-256 -> hard-link) after user confirmation."""
+        plan = self.pending_download_plan
+        self.pending_download_plan = None
+        cart = self._current_cart()
+        cheat = self._current_cheat(cart)
+        if plan is None or cart is None or cheat is None:
+            return "noop"
+        if self._on_download_models is None:
+            self.status_message = "Download handler not attached"
+            return "noop"
+        res = self._on_download_models(cart, cheat, plan)
+        if isinstance(res, ModelPipelinePlan):
+            self.last_pipeline_plan = res
+            self.status_message = res.summary
+        elif isinstance(res, str) and res:
+            self.status_message = res
+        else:
+            self.status_message = f"★ Downloading & verifying {len(plan.missing_items)} model(s) via cipher-crest…"
+        return "select"
+
     def handle_key(self, key: str, data: str = "") -> str | None:
         k = (key or "").lower()
+
+        # Two-step download confirmation prompt (only after disk space verified!)
+        if self.pending_download_plan is not None:
+            if k in ("y", "enter", "return"):
+                return self.confirm_pending_download()
+            if k in ("n", "escape", "esc"):
+                self.pending_download_plan = None
+                self.status_message = "Download cancelled — vault & ComfyUI unchanged"
+                return "menu-back"
+            return "noop"
 
         # Inline new Cheat Code name typing
         if self.creating:
@@ -498,6 +570,9 @@ class RomGeniePanel:
         if k in ("enter", "return", " "):
             if cur.key == "apply":
                 return "cheat-swap" if self.apply_selected_cheat() is not None else "noop"
+            if cur.key == "resolve_models":
+                plan = self.resolve_selected_models()
+                return "select" if plan is not None else "noop"
             if cur.key == "new_cheat":
                 self.creating = True
                 self.draft_name = ""
@@ -554,6 +629,42 @@ class RomGeniePanel:
                     body.append(_pad(f"  {muted}+{len(audit.missing) - 3} more missing{ANSI_RESET}", inner_w))
             else:
                 body.append(_pad(f"{line_sgr}{audit.summary_line()}{ANSI_RESET}", inner_w))
+
+        body.append("")
+        body.append(_pad(f"{ANSI_BOLD}{red}VAULT STORAGE HEADROOM{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+        vols: tuple[DiskVolume, ...] = ()
+        if self._disk_provider is not None:
+            try:
+                vols = tuple(self._disk_provider())
+            except Exception:  # noqa: BLE001
+                vols = ()
+        vault_vol = next((v for v in vols if v.model_vault), vols[0] if vols else None)
+        if vault_vol is not None:
+            req_gb = cheat.size_gb
+            fits = vault_vol.fits(req_gb)
+            fit_sgr = ok if fits else warn
+            fit_tag = "✓ FITS" if fits else "⚠ LOW SPACE"
+            req_part = f" · need ~{req_gb:.1f}G" if req_gb > 0 else ""
+            body.append(
+                _pad(
+                    f"{fit_sgr}{fit_tag}{ANSI_RESET}  {cream}{vault_vol.mount} {vault_vol.free_label}{ANSI_RESET}{muted}{req_part}{ANSI_RESET}",
+                    inner_w,
+                )
+            )
+            if vault_vol.path:
+                body.append(_pad(f"{muted}VAULT {vault_vol.path}{ANSI_RESET}", inner_w))
+        elif self.last_pipeline_plan is not None and self.last_pipeline_plan.vault_total_gb > 0:
+            p = self.last_pipeline_plan
+            fit_sgr = ok if p.has_disk_space else warn
+            body.append(
+                _pad(
+                    f"{fit_sgr}{'✓ FITS' if p.has_disk_space else '⚠ LOW SPACE'}{ANSI_RESET}  "
+                    f"{cream}{p.vault_free_gb:.1f}G free{ANSI_RESET}",
+                    inner_w,
+                )
+            )
+        else:
+            body.append(_pad(f"{muted}run ⛓ RESOLVE & LINK MODELS to inspect vault{ANSI_RESET}", inner_w))
 
         body.append("")
         body.append(_pad(f"{ANSI_BOLD}{red}COMPUTE SPLIT{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
@@ -711,6 +822,16 @@ class RomGeniePanel:
                         _pad(
                             f"{ptr} {ANSI_BOLD}{ok}NEW CHEAT:{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
                             f"{ANSI_BOLD}{cream}{self.draft_name}{red}█{ANSI_NORMAL_INTENSITY}{ANSI_RESET}",
+                            inner_w,
+                        )
+                    )
+                    continue
+                if fld.key == "resolve_models" and self.pending_download_plan is not None:
+                    p = self.pending_download_plan
+                    ws_body.append(
+                        _pad(
+                            f"{ptr} {ANSI_BOLD}{red}[ DOWNLOAD {len(p.missing_items)} (~{p.required_download_gb:.1f}G)? ]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
+                            f"{ok}[Y/Enter] yes{ANSI_RESET} · {muted}[Esc/N] no{ANSI_RESET}",
                             inner_w,
                         )
                     )

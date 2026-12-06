@@ -1686,6 +1686,71 @@ def _per_device_vram_rows(devices: Sequence[ComputeDevice], width: int) -> list[
     return rows
 
 
+def _system_storage_rows(view: ComputeView, width: int) -> list[str]:
+    """System RAM/CPU and per-volume disk space bars showing live headroom for installing models."""
+    sample = view.sample
+    if sample is None:
+        return []
+    has_ram = sample.ram_total_gb > 0.0
+    has_cpu = sample.cpu_pct > 0.0
+    disks = sample.disks
+    if not disks and not has_ram and not has_cpu:
+        return []
+
+    label_w, bar_w, value_w = _metric_columns(width)
+    ok = default_role_sgr("ok")
+    warn = default_role_sgr("warning")
+    err = default_role_sgr("error")
+    muted = default_role_sgr("muted")
+    theme = get_active_theme()
+    cream = fg_hex(theme.cream)
+
+    rows: list[str] = []
+    if has_ram:
+        ram_ratio = max(0.0, min(1.0, sample.ram_used_gb / sample.ram_total_gb))
+        ram_pct = ram_ratio * 100.0
+        lbl = _padded_label("host ram", label_w)
+        val_txt = f"{sample.ram_used_gb:.0f}/{sample.ram_total_gb:.0f}G"
+        if bar_w >= 3:
+            bar = render_threshold_meter(ram_ratio, bar_w, warn_ratio=0.80, crit_ratio=0.92, role=role_for_percent(ram_pct))
+            rows.append(_pad(f"{lbl} {bar} {_red(val_txt.rjust(value_w))}", width))
+        else:
+            rows.append(_pad(f"{lbl} {_red(val_txt)}", width))
+
+    if has_cpu:
+        lbl = _padded_label("host cpu", label_w)
+        val_txt = f"{sample.cpu_pct:.0f}%"
+        if bar_w >= 3:
+            bar = render_threshold_meter(sample.cpu_pct / 100.0, bar_w, warn_ratio=0.85, crit_ratio=0.95, role=role_for_percent(sample.cpu_pct))
+            rows.append(_pad(f"{lbl} {bar} {_red(val_txt.rjust(value_w))}", width))
+        else:
+            rows.append(_pad(f"{lbl} {_red(val_txt)}", width))
+
+    for vol in disks:
+        pct = vol.used_pct
+        tag_base = f"{vol.mount} {vol.label}".strip() if vol.label else (vol.mount or "disk")
+        if vol.model_vault and "vault" not in tag_base.lower():
+            tag_base = f"{vol.mount} vault".strip()
+        lbl = _padded_label(truncate_ansi_cells(tag_base.lower(), label_w), label_w)
+        free_sgr = err if vol.free_gb < 15.0 else (warn if vol.free_gb < 50.0 else ok)
+        val_txt = vol.free_label
+        if bar_w >= 3:
+            bar = render_threshold_meter(vol.used_ratio, bar_w, warn_ratio=0.85, crit_ratio=0.95, role=role_for_percent(pct))
+            rows.append(_pad(f"{lbl} {bar} {free_sgr}{val_txt.rjust(value_w)}{ANSI_RESET}", width))
+        else:
+            rows.append(_pad(f"{lbl} {free_sgr}{val_txt}{ANSI_RESET}", width))
+        if vol.model_vault:
+            cap_note = f"{vol.used_gb:.0f}/{vol.total_gb:.0f}G used"
+            ready_txt = (
+                f"{ok}✓ model vault ready ({vol.free_label}){ANSI_RESET}"
+                if vol.free_gb >= 20.0
+                else f"{warn}⚠ low vault headroom ({vol.free_label}){ANSI_RESET}"
+            )
+            path_part = f" {muted}{vol.path}{ANSI_RESET}" if vol.path else ""
+            rows.append(_pad(f"{' ' * (label_w + 1)}{ready_txt}  {cream}{cap_note}{ANSI_RESET}{path_part}", width))
+    return rows
+
+
 def _legend_bento(box_w: int) -> list[str]:
     """Side-by-side (or stacked when narrow) `凡 LEGEND` Bento explaining live symbols & status LEDs."""
     from tanukura_tui.cartridge import DEVICE_LED_HEX
@@ -1833,6 +1898,10 @@ def render_panel(
                 cart_tps_body = _cart_throughput_rows(view, inner_w)
                 if cart_tps_body:
                     raw_boxes.append((bento_box("流", "CART THROUGHPUT · tok/s", cart_tps_body, box_w), box_w >= 16))
+            elif section_id == "system_storage":
+                storage_body = _system_storage_rows(view, inner_w)
+                if storage_body:
+                    raw_boxes.append((bento_box("盤", "SYSTEM & STORAGE", storage_body, box_w), box_w >= 16))
             elif section_id in _group_title_for_id:
                 group = daily_by_title.get(_group_title_for_id[section_id])
                 if group is None:
