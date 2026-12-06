@@ -1,0 +1,833 @@
+"""ROM Genie & Cheat Code engine (`tanukura-tui`) — full 277-template ComfyUI catalog, multi-host Spark/5060 Ti placement & agent API/MCP contracts.
+
+A *Cartridge* owns its hardware topology (`3-tier-hybrid`, `tp-cluster`, `single-node`) and optional
+*Application* (`""`, `"comfyui"`, `"forma"`). The permanently seated **ROM Genie** sits between the
+Cartridge and the **Tanukura Tensor System** console and holds a catalog of **Cheat Codes** — named
+application templates carrying:
+- A cart-unique 8-digit hex Game Genie code (`XXXX-XXXX`) woven with iconic retro game bytes.
+- Real model dependencies (`CheatModelDep`), custom nodes (`cnr_id`), node/link graph metadata,
+  and per-template settings.
+- **Multi-Host Compute Placement (`CheatComputePlacement`)**:
+  - `local-5060ti`: RTX 5060 Ti (`spire-gpu`, 16 GB VRAM)
+  - `spark-a`: DGX Spark A (`hot-stuff-aa24`, 128 GB unified GB10)
+  - `spark-b`: DGX Spark B (`stud-muffin-c82a`, 128 GB unified GB10)
+  - `sparks-tp`: Dual-Spark TP / xDiT Ring-USP Parallel over 200GbE ConnectX-7 (`10.100.32.x`)
+  - `sparks-split`: Pipeline Split across Spark A (Diffusion) + Spark B (Encoders / Upscale / Audio)
+  - `hybrid-5060ti-sparks`: Heavy UNet/DiT on Spark (128 GB) + pre/post/VAE/ControlNet on 5060 Ti
+    (strictly separated over ComfyUI HTTP API — never merges 5060 Ti into Spark TP!)
+- **GB10 Unified-Memory Best Practices** (synthesized from Apache-2.0 `NVIDIA/dgx-spark-playbooks`,
+  MIT `bjarkebolding/spark-comfyui`, and MIT `Triplany/comfyui-dgx-spark`):
+  `--reserve-vram 8`, `SPARK_ATTENTION=sage|sdpa|ck`, `SPARK_BF16=1`, `comfy-aimdo` DynamicVRAM
+  (never `--gpu-only`), and `SHM_SIZE=16g`.
+- **Local/LAN Agent Interface (`CheatAgentInterface`)**: HTTP/WS API routes + stdio MCP commands +
+  `auth_mode="none-local"` so host PC, Sparks, and local coding agents can call your running
+  local ComfyUI / Forma instances with zero paid API keys.
+
+Zero external dependencies: Python stdlib only.
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import json
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "COMFYUI_GROUPS",
+    "COMPUTE_PLACEMENTS",
+    "COMPUTE_PLACEMENT_LABELS",
+    "HOST_DISPLAY_NAMES",
+    "ICONIC_GENIE_HALF_WORDS",
+    "SPARK_ATTENTIONS",
+    "VRAM_HOSTS",
+    "CheatAgentInterface",
+    "CheatCode",
+    "CheatComputePlacement",
+    "CheatModelDep",
+    "HostModelAudit",
+    "builtin_comfyui_cheat_codes",
+    "builtin_forma_cheat_codes",
+    "builtin_samurai_cheat_codes",
+    "comfyui_local_agent_interface",
+    "default_cheat_codes_for_application",
+    "forma_local_agent_interface",
+    "generate_cheat_hex_code",
+    "group_cheat_codes",
+    "normalize_cheat_hex_code",
+    "parse_comfyui_workflow_json",
+    "placement_preset",
+    "samurai_bridge_agent_interface",
+    "search_cheat_codes",
+]
+
+ICONIC_GENIE_HALF_WORDS: tuple[str, ...] = (
+    "1991",  # Game Genie release year
+    "001E",  # Contra 30 lives (0x1E)
+    "0063",  # 99 lives (0x63)
+    "6502",  # NES 6502 CPU
+    "6581",  # SNES 65816 / C64 SID
+    "1985",  # NES US launch
+    "1990",  # Super Famicom launch
+    "00FF",  # Max 8-bit stat
+    "7FFF",  # Max signed 16-bit HP
+    "C0DE",
+    "CAFE",
+    "BEEF",
+    "1337",
+    "FACE",
+    "F00D",
+    "BABE",
+    "A5A5",
+    "5A5A",
+    "8088",
+    "2600",
+    "7777",
+    "99FF",
+    "0420",
+    "DEAD",
+)
+
+COMFYUI_GROUPS: tuple[str, ...] = (
+    "Image",
+    "ControlNet",
+    "Image Tools",
+    "3D Model",
+    "Video",
+    "Video Tools",
+    "Audio",
+    "LLM",
+    "Utility",
+    "Characters & Brand",
+)
+
+COMPUTE_PLACEMENTS: tuple[str, ...] = (
+    "local-5060ti",
+    "spark-a",
+    "spark-b",
+    "sparks-tp",
+    "sparks-split",
+    "hybrid-5060ti-sparks",
+)
+
+COMPUTE_PLACEMENT_LABELS: dict[str, str] = {
+    "local-5060ti": "5060 Ti (16G)",
+    "spark-a": "SPARK-A (128G)",
+    "spark-b": "SPARK-B (128G)",
+    "sparks-tp": "SPARKS TP2 (256G)",
+    "sparks-split": "SPARKS SPLIT (A+B)",
+    "hybrid-5060ti-sparks": "HYBRID 5060Ti+SPARK",
+}
+
+VRAM_HOSTS: tuple[str, ...] = ("spire-gpu", "spark-a", "spark-b")
+HOST_DISPLAY_NAMES: dict[str, str] = {
+    "spire-gpu": "5060 Ti",
+    "spark-a": "spark-a (hot-stuff)",
+    "spark-b": "spark-b (stud-muffin)",
+    "spark-tp2": "sparks-tp2 (A+B)",
+}
+
+SPARK_ATTENTIONS: tuple[str, ...] = ("sage", "sdpa", "ck")
+
+_HEX_CODE_RE = re.compile(r"^[0-9A-F]{4}-[0-9A-F]{4}$")
+_MD_MODEL_LINK_RE = re.compile(
+    r"\[([^\]]+\.(?:safetensors|ckpt|pt|pth|bin|onnx|gguf))\]\((https?://[^)\s]+)\)",
+    re.IGNORECASE,
+)
+
+
+def normalize_cheat_hex_code(raw: str) -> str:
+    """Normalize an 8-digit hex Game Genie code into `XXXX-XXXX` uppercase, or `""` if invalid."""
+    cleaned = re.sub(r"[^0-9A-Fa-f]", "", (raw or "").strip()).upper()
+    if len(cleaned) != 8:
+        return ""
+    return f"{cleaned[:4]}-{cleaned[4:]}"
+
+
+def generate_cheat_hex_code(
+    cart_id: str,
+    seed_key: str,
+    existing_codes: Sequence[str] = (),
+) -> str:
+    """Generate a deterministic, cart-unique 8-digit hex Game Genie code (`XXXX-XXXX`)."""
+    taken = {c.upper() for c in existing_codes if c}
+    base = f"{(cart_id or 'cart').strip().lower()}::{(seed_key or 'cheat').strip().lower()}"
+    for attempt in range(256):
+        digest = hashlib.sha256(f"{base}#{attempt}".encode()).digest()
+        iconic = ICONIC_GENIE_HALF_WORDS[digest[0] % len(ICONIC_GENIE_HALF_WORDS)]
+        tail = f"{int.from_bytes(digest[1:3], 'big'):04X}"
+        candidate = f"{iconic}-{tail}" if attempt % 2 == 0 else f"{tail}-{iconic}"
+        if candidate not in taken and _HEX_CODE_RE.match(candidate):
+            return candidate
+    fallback = hashlib.sha256(f"{base}#fallback#{len(taken)}".encode()).hexdigest()[:8].upper()
+    return f"{fallback[:4]}-{fallback[4:]}"
+
+
+@dataclass(frozen=True)
+class CheatModelDep:
+    """One model dependency declared by a workflow template (e.g. ComfyUI `properties.models`)."""
+
+    name: str
+    directory: str = "diffusion_models"
+    url: str = ""
+    size_gb: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", str(self.name or "").strip())
+        object.__setattr__(self, "directory", str(self.directory or "diffusion_models").strip().strip("/\\"))
+        object.__setattr__(self, "url", str(self.url or "").strip())
+        object.__setattr__(self, "size_gb", max(0.0, float(self.size_gb or 0.0)))
+
+    @property
+    def rel_path(self) -> str:
+        if not self.name:
+            return ""
+        if "/" in self.name or "\\" in self.name:
+            return self.name.replace("\\", "/")
+        return f"{self.directory}/{self.name}" if self.directory else self.name
+
+
+@dataclass(frozen=True)
+class CheatComputePlacement:
+    """Multi-host VRAM execution placement for a Cheat Code across 5060 Ti + Dual GB10 Sparks.
+
+    Supports single-node (`local-5060ti`, `spark-a`, `spark-b`), dual-Spark distributed
+    (`sparks-tp` over 200GbE ConnectX-7), model-per-Spark pipeline split (`sparks-split`), and
+    hybrid desktop + Spark split (`hybrid-5060ti-sparks` over local/LAN HTTP API — never merging
+    the 5060 Ti into Spark TP).
+    """
+
+    mode: str = "local-5060ti"
+    diffusion_host: str = "spire-gpu"
+    encoder_host: str = "spire-gpu"
+    aux_host: str = "spire-gpu"
+    spark_attention: str = "sage"  # sage (sm_121) | sdpa | ck (Comfy Kitchen INT8)
+    spark_reserve_vram_gb: int = 8  # Critical on GB10 unified memory to prevent hard OOM hangs
+    spark_bf16: bool = True
+    spark_dynamic_vram: bool = True  # comfy-aimdo DynamicVRAM + async offload (avoid --gpu-only)
+
+    def __post_init__(self) -> None:
+        m = str(self.mode or "local-5060ti").strip().lower()
+        object.__setattr__(self, "mode", m if m in COMPUTE_PLACEMENTS else "local-5060ti")
+        object.__setattr__(self, "diffusion_host", str(self.diffusion_host or "spire-gpu").strip().lower())
+        object.__setattr__(self, "encoder_host", str(self.encoder_host or self.diffusion_host).strip().lower())
+        object.__setattr__(self, "aux_host", str(self.aux_host or self.diffusion_host).strip().lower())
+        attn = str(self.spark_attention or "sage").strip().lower()
+        object.__setattr__(self, "spark_attention", attn if attn in SPARK_ATTENTIONS else "sage")
+        object.__setattr__(self, "spark_reserve_vram_gb", max(0, min(64, int(self.spark_reserve_vram_gb))))
+        object.__setattr__(self, "spark_bf16", bool(self.spark_bf16))
+        object.__setattr__(self, "spark_dynamic_vram", bool(self.spark_dynamic_vram))
+
+    @property
+    def label(self) -> str:
+        return COMPUTE_PLACEMENT_LABELS.get(self.mode, self.mode.upper())
+
+    @property
+    def target_hosts(self) -> tuple[str, ...]:
+        """Concrete VRAM hosts that must have models verified for this placement."""
+        hosts: list[str] = []
+        for h in (self.diffusion_host, self.encoder_host, self.aux_host):
+            if h == "spark-tp2":
+                for sp in ("spark-a", "spark-b"):
+                    if sp not in hosts:
+                        hosts.append(sp)
+            elif h in VRAM_HOSTS and h not in hosts:
+                hosts.append(h)
+        if self.mode == "sparks-tp":
+            for sp in ("spark-a", "spark-b"):
+                if sp not in hosts:
+                    hosts.append(sp)
+        return tuple(hosts) or ("spire-gpu",)
+
+    @property
+    def uses_sparks(self) -> bool:
+        return any(h in ("spark-a", "spark-b") for h in self.target_hosts)
+
+    def role_map_summary(self) -> str:
+        if self.mode == "local-5060ti":
+            return "all on 5060 Ti (16G)"
+        if self.mode == "spark-a":
+            return "all on spark-a (128G GB10)"
+        if self.mode == "spark-b":
+            return "all on spark-b (128G GB10)"
+        if self.mode == "sparks-tp":
+            return "TP/xDiT on spark-a + spark-b (200GbE 10.100.32.x)"
+        if self.mode == "sparks-split":
+            return f"UNet:{self.diffusion_host} · Enc:{self.encoder_host} · Aux:{self.aux_host}"
+        return f"UNet:{self.diffusion_host} · Enc:{self.encoder_host} · Pre/VAE:{self.aux_host}"
+
+    def spark_env_vars(self) -> dict[str, str]:
+        """Recommended GB10 Spark environment variables (MIT spark-comfyui / comfyui-dgx-spark)."""
+        env = {
+            "SPARK_ATTENTION": self.spark_attention,
+            "SPARK_RESERVE_VRAM": str(self.spark_reserve_vram_gb),
+            "SPARK_BF16": "1" if self.spark_bf16 else "0",
+            "SPARK_STATIC_VRAM": "0" if self.spark_dynamic_vram else "1",
+            "SHM_SIZE": "16g",
+        }
+        if self.mode == "sparks-tp":
+            env["NCCL_SOCKET_IFNAME"] = "enp1s0f1np1"
+            env["MASTER_ADDR"] = "10.100.32.1"
+            env["WORLD_SIZE"] = "2"
+        return env
+
+    def spark_cli_flags(self) -> tuple[str, ...]:
+        """Recommended ComfyUI CLI flags for DGX Spark GB10 unified memory (never `--gpu-only`)."""
+        flags = ["--reserve-vram", str(self.spark_reserve_vram_gb)]
+        if self.spark_bf16:
+            flags.append("--bf16-unet")
+        if self.spark_attention == "sage":
+            flags.append("--use-sage-attention")
+        return tuple(flags)
+
+
+def placement_preset(mode: str) -> CheatComputePlacement:
+    """Build a battle-tested default `CheatComputePlacement` for any of the 6 hardware modes."""
+    m = (mode or "local-5060ti").strip().lower()
+    if m == "spark-a":
+        return CheatComputePlacement(
+            mode="spark-a",
+            diffusion_host="spark-a",
+            encoder_host="spark-a",
+            aux_host="spark-a",
+        )
+    if m == "spark-b":
+        return CheatComputePlacement(
+            mode="spark-b",
+            diffusion_host="spark-b",
+            encoder_host="spark-b",
+            aux_host="spark-b",
+        )
+    if m == "sparks-tp":
+        return CheatComputePlacement(
+            mode="sparks-tp",
+            diffusion_host="spark-tp2",
+            encoder_host="spark-a",
+            aux_host="spark-a",
+        )
+    if m == "sparks-split":
+        return CheatComputePlacement(
+            mode="sparks-split",
+            diffusion_host="spark-a",
+            encoder_host="spark-b",
+            aux_host="spark-b",
+        )
+    if m == "hybrid-5060ti-sparks":
+        return CheatComputePlacement(
+            mode="hybrid-5060ti-sparks",
+            diffusion_host="spark-a",
+            encoder_host="spark-a",
+            aux_host="spire-gpu",
+        )
+    return CheatComputePlacement(
+        mode="local-5060ti",
+        diffusion_host="spire-gpu",
+        encoder_host="spire-gpu",
+        aux_host="spire-gpu",
+    )
+
+
+@dataclass(frozen=True)
+class HostModelAudit:
+    """Per-VRAM-host model availability check (drives missing-model warnings on 5060 Ti, spark-a, spark-b)."""
+
+    host: str
+    present: int = 0
+    total: int = 0
+    missing: tuple[str, ...] = ()
+    reachable: bool = True
+    note: str = ""
+
+    @property
+    def has_warning(self) -> bool:
+        return (not self.reachable) or bool(self.missing)
+
+    @property
+    def display_host(self) -> str:
+        return HOST_DISPLAY_NAMES.get(self.host, self.host)
+
+    def summary_line(self) -> str:
+        if not self.reachable:
+            return f"⚠ {self.display_host}: unreachable ({self.note or 'offline'})"
+        if self.total == 0:
+            return f"✓ {self.display_host}: no external checkpoints needed"
+        if self.missing:
+            shown = ", ".join(self.missing[:2])
+            extra = f" +{len(self.missing) - 2} more" if len(self.missing) > 2 else ""
+            return f"⚠ MISSING on {self.display_host} ({self.present}/{self.total}): {shown}{extra}"
+        return f"✓ {self.display_host}: {self.present}/{self.total} models ready"
+
+
+@dataclass(frozen=True)
+class CheatAgentInterface:
+    """How AI agents, Sparks, or local host services talk to the running application (API / MCP / CLI)."""
+
+    protocol: str = ""
+    scope: str = "local-lan"  # "local-lan" | "stdio-mcp" | "remote"
+    api_base: str = ""
+    endpoints: tuple[str, ...] = ()
+    mcp_command: str = ""
+    mcp_url: str = ""
+    auth_mode: str = "none-local"
+    callers: str = "host-pc,spark-a,spark-b"
+    docs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "protocol", str(self.protocol or "").strip())
+        object.__setattr__(self, "scope", str(self.scope or "local-lan").strip())
+        object.__setattr__(self, "api_base", str(self.api_base or "").strip())
+        object.__setattr__(self, "endpoints", tuple(str(e).strip() for e in self.endpoints if str(e).strip()))
+        object.__setattr__(self, "mcp_command", str(self.mcp_command or "").strip())
+        object.__setattr__(self, "mcp_url", str(self.mcp_url or "").strip())
+        object.__setattr__(self, "auth_mode", str(self.auth_mode or "none-local").strip())
+        object.__setattr__(self, "callers", str(self.callers or "").strip())
+        object.__setattr__(self, "docs", tuple(str(d).strip() for d in self.docs if str(d).strip()))
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.protocol or self.api_base or self.mcp_command or self.mcp_url)
+
+    def summary_tag(self) -> str:
+        parts: list[str] = []
+        if self.api_base:
+            parts.append(f"API {self.api_base}")
+        if self.mcp_command:
+            parts.append("MCP")
+        return " · ".join(parts) or self.protocol or "local"
+
+
+def comfyui_local_agent_interface(placement: CheatComputePlacement | None = None) -> CheatAgentInterface:
+    """Local/LAN ComfyUI HTTP + WebSocket + local MCP contract tailored to the Cheat Code's placement."""
+    mode = placement.mode if placement is not None else "local-5060ti"
+    if mode == "spark-a":
+        api_base = "http://192.168.1.149:8190"
+    elif mode == "spark-b":
+        api_base = "http://192.168.1.119:8190"
+    elif mode in ("sparks-tp", "sparks-split"):
+        api_base = "http://192.168.1.149:8190"
+    else:
+        api_base = "http://127.0.0.1:8189"
+    return CheatAgentInterface(
+        protocol="comfyui-http+mcp",
+        scope="local-lan",
+        api_base=api_base,
+        endpoints=(
+            "POST /prompt",
+            "GET /history/{prompt_id}",
+            "GET /view",
+            "GET /object_info",
+            "GET /system_stats",
+            "POST /free",
+            "WS /ws",
+        ),
+        mcp_command="comfy mcp",
+        auth_mode="none-local",
+        callers="host-pc,spark-a,spark-b,local-agents",
+        docs=(
+            "https://docs.comfy.org/agent-tools",
+            "https://docs.comfy.org/development/comfy-router/quickstart",
+        ),
+    )
+
+
+def forma_local_agent_interface() -> CheatAgentInterface:
+    """Native Forma MCP + headless HTTP worker contract (callable by host & Spark agents)."""
+    return CheatAgentInterface(
+        protocol="forma-mcp+http",
+        scope="local-lan",
+        api_base="http://127.0.0.1:8080",
+        endpoints=("POST /v1/eval", "POST /v1/process", "GET /health"),
+        mcp_command=r"F:\REPOS\forma\target\release\forma-mcp.exe",
+        auth_mode="none-local",
+        callers="host-pc,spark-a,spark-b,local-agents",
+        docs=(r"F:\REPOS\forma\SKILL.md", r"F:\REPOS\forma\AGENTS.md"),
+    )
+
+
+def samurai_bridge_agent_interface() -> CheatAgentInterface:
+    """OpenAI-compatible `tanukura-tensor` bridge contract."""
+    return CheatAgentInterface(
+        protocol="openai-http",
+        scope="local-lan",
+        api_base="http://127.0.0.1:8766/v1",
+        endpoints=("POST /v1/chat/completions", "GET /v1/models", "POST /repo", "GET /status"),
+        auth_mode="none-local",
+        callers="host-pc,code-puppy,local-agents",
+    )
+
+
+@dataclass(frozen=True)
+class CheatCode:
+    """One ROM Genie template ("Cheat Code") bound to a Cartridge."""
+
+    code: str
+    name: str
+    group: str = "General"
+    template_id: str = ""
+    description: str = ""
+    template_url: str = ""
+    models: tuple[CheatModelDep, ...] = ()
+    custom_nodes: tuple[str, ...] = ()
+    node_types: tuple[str, ...] = ()
+    node_count: int = 0
+    link_count: int = 0
+    min_app_version: str = ""
+    size_gb: float = 0.0
+    settings: tuple[tuple[str, str], ...] = ()
+    agent_interface: CheatAgentInterface = field(default_factory=CheatAgentInterface)
+    placement: CheatComputePlacement = field(default_factory=CheatComputePlacement)
+
+    def __post_init__(self) -> None:
+        norm = normalize_cheat_hex_code(self.code)
+        if not norm:
+            norm = generate_cheat_hex_code(self.group or "cart", self.template_id or self.name or "cheat")
+        object.__setattr__(self, "code", norm)
+        object.__setattr__(self, "name", str(self.name or "Unnamed Cheat").strip())
+        object.__setattr__(self, "group", str(self.group or "General").strip())
+        object.__setattr__(self, "template_id", str(self.template_id or "").strip())
+        object.__setattr__(self, "description", str(self.description or "").strip())
+        object.__setattr__(self, "template_url", str(self.template_url or "").strip())
+        object.__setattr__(self, "models", tuple(self.models))
+        object.__setattr__(self, "custom_nodes", tuple(str(n).strip() for n in self.custom_nodes if str(n).strip()))
+        object.__setattr__(self, "node_types", tuple(str(n).strip() for n in self.node_types if str(n).strip()))
+        object.__setattr__(self, "node_count", max(0, int(self.node_count or 0)))
+        object.__setattr__(self, "link_count", max(0, int(self.link_count or 0)))
+        object.__setattr__(self, "min_app_version", str(self.min_app_version or "").strip())
+        est_sz = float(self.size_gb or 0.0)
+        if est_sz <= 0.0 and self.models:
+            est_sz = round(sum(m.size_gb for m in self.models), 2)
+        object.__setattr__(self, "size_gb", max(0.0, est_sz))
+        if isinstance(self.settings, Mapping):
+            pairs = tuple((str(k), str(v)) for k, v in self.settings.items())
+        else:
+            pairs = tuple((str(k), str(v)) for k, v in self.settings)
+        object.__setattr__(self, "settings", pairs)
+
+    def settings_dict(self) -> dict[str, str]:
+        return dict(self.settings)
+
+    @property
+    def required_model_paths(self) -> tuple[str, ...]:
+        return tuple(m.rel_path for m in self.models if m.rel_path)
+
+    def with_placement(self, placement: CheatComputePlacement) -> CheatCode:
+        iface = self.agent_interface
+        if iface.protocol == "comfyui-http+mcp":
+            iface = comfyui_local_agent_interface(placement)
+        return replace(self, placement=placement, agent_interface=iface)
+
+
+def parse_comfyui_workflow_json(
+    raw_json: str | Mapping[str, Any],
+    *,
+    cart_id: str = "easel-comfyui",
+    name: str = "",
+    group: str = "Image",
+    template_id: str = "",
+    template_url: str = "",
+    existing_codes: Sequence[str] = (),
+    placement_mode: str = "local-5060ti",
+) -> CheatCode:
+    """Parse an official ComfyUI workflow template JSON into a structured `CheatCode`."""
+    data: Any = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+    if not isinstance(data, Mapping):
+        raise ValueError("ComfyUI workflow JSON must decode to an object")
+
+    all_nodes: list[Mapping[str, Any]] = []
+    top_nodes = data.get("nodes")
+    if isinstance(top_nodes, list):
+        all_nodes.extend(n for n in top_nodes if isinstance(n, Mapping))
+
+    defs = data.get("definitions")
+    if isinstance(defs, Mapping):
+        subgraphs = defs.get("subgraphs")
+        if isinstance(subgraphs, list):
+            for sg in subgraphs:
+                if isinstance(sg, Mapping) and isinstance(sg.get("nodes"), list):
+                    all_nodes.extend(n for n in sg["nodes"] if isinstance(n, Mapping))
+
+    links = data.get("links")
+    link_count = len(links) if isinstance(links, list) else int(data.get("last_link_id") or 0)
+    if isinstance(defs, Mapping) and isinstance(defs.get("subgraphs"), list):
+        for sg in defs["subgraphs"]:
+            if isinstance(sg, Mapping) and isinstance(sg.get("links"), list):
+                link_count += len(sg["links"])
+
+    seen_models: dict[str, CheatModelDep] = {}
+    custom_nodes: list[str] = []
+    node_types: list[str] = []
+
+    for node in all_nodes:
+        ntype = str(node.get("type") or "").strip()
+        if ntype and ntype not in node_types and len(ntype) < 48:
+            if not re.fullmatch(r"[0-9a-fA-F-]{36}", ntype):
+                node_types.append(ntype)
+
+        props = node.get("properties")
+        if isinstance(props, Mapping):
+            cnr = str(props.get("cnr_id") or "").strip()
+            if cnr and cnr.lower() != "comfy-core" and cnr not in custom_nodes:
+                custom_nodes.append(cnr)
+
+            raw_models = props.get("models")
+            if isinstance(raw_models, list):
+                for item in raw_models:
+                    if not isinstance(item, Mapping):
+                        continue
+                    m_name = str(item.get("name") or "").strip()
+                    m_dir = str(item.get("directory") or "diffusion_models").strip()
+                    m_url = str(item.get("url") or "").strip()
+                    if m_name:
+                        dep = CheatModelDep(name=m_name, directory=m_dir, url=m_url)
+                        seen_models.setdefault(dep.rel_path, dep)
+
+        if ntype == "MarkdownNote" and isinstance(node.get("widgets_values"), list):
+            for val in node["widgets_values"]:
+                if not isinstance(val, str):
+                    continue
+                for m_name, m_url in _MD_MODEL_LINK_RE.findall(val):
+                    guess_dir = "diffusion_models"
+                    for candidate_dir in (
+                        "text_encoders",
+                        "vae",
+                        "loras",
+                        "clip_vision",
+                        "checkpoints",
+                        "controlnet",
+                        "upscale_models",
+                        "audio_encoders",
+                        "diffusion_models",
+                    ):
+                        if f"/{candidate_dir}/" in m_url:
+                            guess_dir = candidate_dir
+                            break
+                    dep = CheatModelDep(name=m_name.strip(), directory=guess_dir, url=m_url.strip())
+                    seen_models.setdefault(dep.rel_path, dep)
+
+    slug = template_id or str(data.get("id") or name or "comfy-template")
+    title = name or slug.replace("_", " ").title()
+    code = generate_cheat_hex_code(cart_id, slug, existing_codes=existing_codes)
+    plc = placement_preset(placement_mode)
+
+    return CheatCode(
+        code=code,
+        name=title,
+        group=group,
+        template_id=slug,
+        description=f"ComfyUI workflow: {len(all_nodes)} nodes, {link_count} links, {len(seen_models)} models.",
+        template_url=template_url,
+        models=tuple(seen_models.values()),
+        custom_nodes=tuple(custom_nodes),
+        node_types=tuple(node_types[:16]),
+        node_count=len(all_nodes),
+        link_count=link_count,
+        placement=plc,
+        agent_interface=comfyui_local_agent_interface(plc),
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def builtin_comfyui_cheat_codes() -> tuple[CheatCode, ...]:
+    """Load the full bundled 277-template open-source `Comfy-Org/workflow_templates` catalog."""
+    catalog_path = Path(__file__).resolve().parent / "data" / "comfyui_templates_catalog.json"
+    if catalog_path.is_file():
+        try:
+            raw = json.loads(catalog_path.read_text(encoding="utf-8"))
+            templates = raw.get("templates") if isinstance(raw, dict) else None
+            if isinstance(templates, list) and templates:
+                out: list[CheatCode] = []
+                for item in templates:
+                    if not isinstance(item, dict):
+                        continue
+                    plc = placement_preset(str(item.get("placement") or "local-5060ti"))
+                    models = tuple(
+                        CheatModelDep(
+                            name=str(m.get("name") or ""),
+                            directory=str(m.get("directory") or "diffusion_models"),
+                            url=str(m.get("url") or ""),
+                            size_gb=float(m.get("size_gb") or 0.0),
+                        )
+                        for m in (item.get("models") or [])
+                        if isinstance(m, dict) and m.get("name")
+                    )
+                    out.append(
+                        CheatCode(
+                            code=str(item.get("code") or ""),
+                            name=str(item.get("name") or item.get("template_id") or "Template"),
+                            group=str(item.get("group") or "Image"),
+                            template_id=str(item.get("template_id") or ""),
+                            description=str(item.get("description") or ""),
+                            template_url=str(item.get("template_url") or ""),
+                            models=models,
+                            min_app_version=str(item.get("min_app_version") or ""),
+                            size_gb=float(item.get("size_gb") or 0.0),
+                            placement=plc,
+                            agent_interface=comfyui_local_agent_interface(plc),
+                        )
+                    )
+                if out:
+                    return tuple(out)
+        except (OSError, ValueError):
+            pass
+
+    # Minimal fallback if data file is unavailable
+    plc = placement_preset("local-5060ti")
+    return (
+        CheatCode(
+            code="1991-001E",
+            name="Anima: Anime Text to Image",
+            group="Image",
+            template_id="image_anima_base_v1",
+            description="Anima base v1.0 anime T2I + Turbo LoRA.",
+            template_url="https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_anima_base_v1.json",
+            models=(
+                CheatModelDep("anima-base-v1.0.safetensors", "diffusion_models", size_gb=3.89),
+                CheatModelDep("qwen_3_06b_base.safetensors", "text_encoders", size_gb=1.11),
+                CheatModelDep("qwen_image_vae.safetensors", "vae", size_gb=0.24),
+                CheatModelDep("anima-turbo-lora-v0.2.safetensors", "loras", size_gb=0.14),
+            ),
+            placement=plc,
+            agent_interface=comfyui_local_agent_interface(plc),
+        ),
+    )
+
+
+def builtin_forma_cheat_codes() -> tuple[CheatCode, ...]:
+    """Built-in ROM Genie CAD preset Cheat Codes for `FORMA-FORGE` (with MCP + local HTTP API contract)."""
+    iface = forma_local_agent_interface()
+    plc = placement_preset("hybrid-5060ti-sparks")
+    return (
+        CheatCode(
+            code="C0DE-1991",
+            name="Precision MM CAD + Strict Lint",
+            group="Mechanical",
+            template_id="forma_mm_strict_cad",
+            description="Metric mm engineering parts with --strict manifold check, quad PNG & SVG blueprint.",
+            settings=(("unit", "mm"), ("strict", "true"), ("critique", "true"), ("view", "quad")),
+            placement=plc,
+            agent_interface=iface,
+        ),
+        CheatCode(
+            code="6502-001E",
+            name="Bambu P1S PLA Print-Ready",
+            group="3D Print",
+            template_id="forma_bambu_p1s_pla",
+            description="Auto-runs forma-print DFM check (overhangs, walls, bed adhesion) + .3mf export.",
+            settings=(("unit", "mm"), ("printer", "bambu_p1s"), ("material", "PLA"), ("export", "3mf")),
+            placement=plc,
+            agent_interface=iface,
+        ),
+        CheatCode(
+            code="1337-CAFE",
+            name="Involute Gear & Assembly Kit",
+            group="Mechanical",
+            template_id="forma_gear_assembly",
+            description="Multi-part parametric gear train with clearance() & pairwise contact-graph lint.",
+            settings=(("unit", "mm"), ("scene", "true"), ("lint", "true"), ("view", "iso")),
+            placement=plc,
+            agent_interface=iface,
+        ),
+        CheatCode(
+            code="7FFF-BEEF",
+            name="Blender & GLB PBR Studio",
+            group="Export",
+            template_id="forma_glb_pbr_studio",
+            description="Exports Y-up glTF 2.0 .glb + Blender bridge .blend with triplanar UVs.",
+            settings=(("unit", "m"), ("export", "glb,blend"), ("view", "quad")),
+            placement=plc,
+            agent_interface=iface,
+        ),
+    )
+
+
+def builtin_samurai_cheat_codes() -> tuple[CheatCode, ...]:
+    """Built-in ROM Genie coding profiles for `SAMURAI-KATANA`."""
+    iface = samurai_bridge_agent_interface()
+    plc = placement_preset("hybrid-5060ti-sparks")
+    return (
+        CheatCode(
+            code="1985-C0DE",
+            name="Strict ContextPack Hybrid",
+            group="Coding",
+            template_id="samurai_contextpack_strict",
+            description="Default 3T split: Spark TP2 compiles ContextPacks, 5060 Ti executes hydrated slices.",
+            settings=(("threshold_tokens", "17000"), ("cross_file_min_files", "3")),
+            placement=plc,
+            agent_interface=iface,
+        ),
+        CheatCode(
+            code="001E-1337",
+            name="Aggressive Spark Planner",
+            group="Coding",
+            template_id="samurai_spark_heavy",
+            description="Routes multi-file & medium prompts (>8k tok) early to Spark TP2 compiler.",
+            settings=(("threshold_tokens", "8000"), ("cross_file_min_files", "2")),
+            placement=plc,
+            agent_interface=iface,
+        ),
+    )
+
+
+def default_cheat_codes_for_application(application: str, *, cart_id: str = "") -> tuple[CheatCode, ...]:
+    """Return built-in ROM Genie Cheat Codes matching an application or built-in cartridge."""
+    app = (application or "").strip().lower()
+    cid = (cart_id or "").strip().lower()
+    if app == "comfyui" or cid == "easel-comfyui":
+        return builtin_comfyui_cheat_codes()
+    if app == "forma" or cid == "forma-forge":
+        return builtin_forma_cheat_codes()
+    if cid == "samurai-katana":
+        return builtin_samurai_cheat_codes()
+    return ()
+
+
+def group_cheat_codes(codes: Sequence[CheatCode]) -> list[tuple[str, list[CheatCode]]]:
+    """Group Cheat Codes by category while preserving canonical group order."""
+    buckets: dict[str, list[CheatCode]] = {}
+    for item in codes:
+        grp = item.group or "General"
+        buckets.setdefault(grp, []).append(item)
+
+    preferred = {name: idx for idx, name in enumerate(COMFYUI_GROUPS)}
+    ordered_keys = sorted(buckets.keys(), key=lambda g: (preferred.get(g, 999), g.lower()))
+    return [(k, buckets[k]) for k in ordered_keys]
+
+
+def search_cheat_codes(
+    codes: Sequence[CheatCode],
+    query: str = "",
+    *,
+    group: str = "",
+) -> list[CheatCode]:
+    """Filter Cheat Codes by optional group and case-insensitive search substring."""
+    q = (query or "").strip().lower()
+    g = (group or "").strip().lower()
+    out: list[CheatCode] = []
+    for item in codes:
+        if g and g != "all" and item.group.lower() != g:
+            continue
+        if q:
+            haystack = " ".join(
+                (
+                    item.code,
+                    item.name,
+                    item.group,
+                    item.template_id,
+                    item.description,
+                    item.placement.mode,
+                    item.placement.label,
+                    item.agent_interface.protocol,
+                    item.agent_interface.api_base,
+                    item.agent_interface.mcp_command,
+                    " ".join(m.name for m in item.models),
+                    " ".join(item.custom_nodes),
+                )
+            ).lower()
+            if q not in haystack:
+                continue
+        out.append(item)
+    return out

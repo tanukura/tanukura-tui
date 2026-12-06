@@ -1,0 +1,779 @@
+"""`RomGeniePanel` — The dedicated `ROM GENIE` drawer tab (`tanukura-tui`).
+
+Interactive workshop for configuring, searching, grouping, creating, auditing, and hot-swapping
+per-cartridge **Cheat Codes** (including all 277 official open-source ComfyUI workflow templates,
+6 multi-host VRAM placements across 5060 Ti + Dual GB10 Sparks, per-host missing-model warnings,
+and local/LAN Agent API + MCP contracts).
+
+Zero external dependencies: pure stdlib Python + `tanukura_tui` primitives.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+
+from tanukura_tui.canvas import default_role_sgr
+from tanukura_tui.cartridge import CartridgeLibrary, CartridgeSpec
+from tanukura_tui.compute_view import (
+    BENTO_MAX_OUTER_WIDTH,
+    LEGEND_GAP_COLS,
+    LEGEND_MIN_SIDE_BY_SIDE_WIDTH,
+    LEGEND_OUTER_WIDTH,
+)
+from tanukura_tui.console_deck import (
+    _CHEAT_BLUE_HEX,
+    _GENIE_LIME_BG,
+    _GENIE_LIME_FG,
+    _GENIE_RED_BG,
+    _GENIE_RED_FG,
+    _GENIE_SHELL_FG,
+    _GENIE_WHITE_FG,
+    ConsoleDeckState,
+    _bento_box,
+    _pad,
+)
+from tanukura_tui.rom_genie import (
+    COMPUTE_PLACEMENTS,
+    SPARK_ATTENTIONS,
+    CheatCode,
+    HostModelAudit,
+    group_cheat_codes,
+    placement_preset,
+    search_cheat_codes,
+)
+from tanukura_tui.ui import (
+    ANSI_BOLD,
+    ANSI_NORMAL_INTENSITY,
+    ANSI_RESET,
+    apply_canvas_circle_pattern,
+    fg_hex,
+    get_active_theme,
+)
+
+_DIFFUSION_HOSTS: tuple[str, ...] = ("spire-gpu", "spark-a", "spark-b", "spark-tp2")
+_SINGLE_HOSTS: tuple[str, ...] = ("spire-gpu", "spark-a", "spark-b")
+_RESERVE_PRESETS: tuple[int, ...] = (4, 8, 12, 16)
+
+__all__ = ["RomGeniePanel"]
+
+
+@dataclass
+class _GenieField:
+    key: str
+    label: str
+    kind: str  # "cycle" | "bool" | "action"
+    value_text: str
+
+
+class RomGeniePanel:
+    """Dedicated `ROM GENIE` drawer tab for configuring Cheat Codes, Spark/5060 Ti splits & VRAM model audits."""
+
+    def __init__(
+        self,
+        deck: ConsoleDeckState | None = None,
+        *,
+        library: CartridgeLibrary | None = None,
+        audit_provider: Callable[[CartridgeSpec, CheatCode], tuple[HostModelAudit, ...]] | None = None,
+        on_refresh_hosts: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.deck = deck
+        self.library = (
+            library
+            if library is not None
+            else (deck.library if deck is not None else CartridgeLibrary())
+        )
+        self._audit_provider = audit_provider
+        self._on_refresh_hosts = on_refresh_hosts
+        self._clock = clock
+
+        self.focused: bool = False
+        self.focus_zone: str = "workshop"  # "workshop" | "catalog"
+        self.cursor: int = 0
+        self.selected_cart_id: str = ""
+        self.selected_cheat_code: str = ""
+
+        # Catalog browser state
+        self.search_query: str = ""
+        self.search_active: bool = False
+        self.group_filter: str = "ALL"
+        self.catalog_index: int = 0
+        self.catalog_scroll: int = 0
+
+        # Inline new Cheat Code creation
+        self.creating: bool = False
+        self.draft_name: str = ""
+        self.status_message: str = "alt+m focus · Tab workshop/catalog · ←/→ placement · / search"
+
+    # -- active cart & cheat resolution --------------------------------------
+    def _current_cart(self) -> CartridgeSpec | None:
+        if self.selected_cart_id:
+            found = self.library.get(self.selected_cart_id)
+            if found is not None:
+                return found
+        if self.deck is not None and self.deck.inserted is not None:
+            self.selected_cart_id = self.deck.inserted.cart_id
+            return self.deck.inserted
+        carts = self.library.list()
+        if not carts:
+            return None
+        # Prefer an application cart (like EASEL-COMFYUI) when nothing is seated yet
+        preferred = next((c for c in carts if c.application == "comfyui"), carts[0])
+        self.selected_cart_id = preferred.cart_id
+        return preferred
+
+    def _current_cheat(self, cart: CartridgeSpec | None) -> CheatCode | None:
+        if cart is None or not cart.cheat_codes:
+            return None
+        if self.selected_cheat_code:
+            found = cart.cheat_by_code(self.selected_cheat_code)
+            if found is not None:
+                return found
+        active = cart.active_cheat
+        if active is not None:
+            self.selected_cheat_code = active.code
+        return active
+
+    def available_groups(self, cart: CartridgeSpec | None) -> list[str]:
+        if cart is None or not cart.cheat_codes:
+            return ["ALL"]
+        return ["ALL", *[grp for grp, _ in group_cheat_codes(cart.cheat_codes)]]
+
+    def filtered_cheats(self, cart: CartridgeSpec | None) -> list[CheatCode]:
+        if cart is None:
+            return []
+        grp = "" if self.group_filter == "ALL" else self.group_filter
+        return search_cheat_codes(cart.cheat_codes, self.search_query, group=grp)
+
+    def audit_cheat(self, cart: CartridgeSpec | None, cheat: CheatCode | None) -> tuple[HostModelAudit, ...]:
+        if cart is None or cheat is None:
+            return ()
+        if self._audit_provider is not None:
+            try:
+                return tuple(self._audit_provider(cart, cheat))
+            except Exception:  # noqa: BLE001
+                return ()
+        # Pure-model fallback when no live host runtime is attached (e.g. standalone unit tests)
+        return tuple(
+            HostModelAudit(
+                host=h,
+                present=len(cheat.models),
+                total=len(cheat.models),
+                missing=(),
+                reachable=True,
+                note="offline-check",
+            )
+            for h in cheat.placement.target_hosts
+        )
+
+    # -- mutations -----------------------------------------------------------
+    def _save_cart(self, updated: CartridgeSpec) -> CartridgeSpec:
+        try:
+            self.library.save(updated)
+        except OSError:
+            pass
+        self.selected_cart_id = updated.cart_id
+        if self.deck is not None and self.deck.inserted is not None and self.deck.inserted.cart_id == updated.cart_id:
+            self.deck.inserted = updated
+        return updated
+
+    def cycle_cartridge(self, delta: int) -> CartridgeSpec | None:
+        carts = list(self.library.reload())
+        if not carts:
+            return None
+        ids = [c.cart_id for c in carts]
+        idx = ids.index(self.selected_cart_id) if self.selected_cart_id in ids else 0
+        nxt = carts[(idx + delta) % len(carts)]
+        self.selected_cart_id = nxt.cart_id
+        self.selected_cheat_code = nxt.active_cheat_code
+        self.group_filter = "ALL"
+        self.search_query = ""
+        self.catalog_index = 0
+        self.catalog_scroll = 0
+        self.status_message = f"Viewing ROM Genie for {nxt.name} ({len(nxt.cheat_codes)} cheat codes)"
+        return nxt
+
+    def cycle_cheat(self, delta: int) -> CheatCode | None:
+        cart = self._current_cart()
+        items = self.filtered_cheats(cart)
+        if not items:
+            return None
+        codes = [c.code for c in items]
+        idx = codes.index(self.selected_cheat_code) if self.selected_cheat_code in codes else 0
+        nxt = items[(idx + delta) % len(items)]
+        self.selected_cheat_code = nxt.code
+        self.catalog_index = (idx + delta) % len(items)
+        self.status_message = f"Selected {nxt.code} · {nxt.name}"
+        return nxt
+
+    def _update_cheat_placement(self, updater: Callable[[CheatCode], CheatCode]) -> CheatCode | None:
+        cart = self._current_cart()
+        cheat = self._current_cheat(cart)
+        if cart is None or cheat is None:
+            return None
+        updated_cheat = updater(cheat)
+        updated_cart = cart.with_updated_cheat(updated_cheat, activate=False)
+        self._save_cart(updated_cart)
+        self.selected_cheat_code = updated_cheat.code
+        self.status_message = (
+            f"Updated {updated_cheat.code} → {updated_cheat.placement.label} "
+            f"({updated_cheat.placement.role_map_summary()})"
+        )
+        return updated_cheat
+
+    def apply_selected_cheat(self) -> CheatCode | None:
+        """Arm the selected Cheat Code on the cartridge and trigger live hot-swap if booted on `TTS`."""
+        cart = self._current_cart()
+        cheat = self._current_cheat(cart)
+        if cart is None or cheat is None:
+            return None
+        updated = cart.with_active_cheat(cheat.code)
+        self._save_cart(updated)
+        if self.deck is not None and self.deck.inserted is not None and self.deck.inserted.cart_id == updated.cart_id:
+            self.deck.select_cheat_code(cheat.code)
+            if self.deck.booted:
+                self.status_message = f"★ HOT-SWAPPED {cheat.code} · {cheat.name} ({cheat.placement.label})"
+            else:
+                self.status_message = f"★ ARMED {cheat.code} · {cheat.name} ({cheat.placement.label})"
+        else:
+            self.status_message = f"★ SAVED ACTIVE {cheat.code} on {updated.name} ({cheat.placement.label})"
+        return cheat
+
+    def mint_cheat_code(self, name: str) -> CheatCode | None:
+        cart = self._current_cart()
+        clean = (name or "").strip()
+        if cart is None or not clean:
+            return None
+        grp = self.group_filter if self.group_filter not in ("", "ALL") else "Custom"
+        updated, created = cart.with_added_cheat(clean, group=grp, activate=True)
+        self._save_cart(updated)
+        self.selected_cheat_code = created.code
+        self.status_message = f"★ MINTED {created.code} · {created.name} on {updated.name}"
+        return created
+
+    # -- workshop fields & keys ----------------------------------------------
+    @staticmethod
+    def _step(options: Sequence[object], cur: object, delta: int) -> object:
+        if not options:
+            return cur
+        try:
+            idx = list(options).index(cur)
+        except ValueError:
+            idx = 0
+        return options[(idx + delta) % len(options)]
+
+    def _fields(self) -> list[_GenieField]:
+        cart = self._current_cart()
+        cheat = self._current_cheat(cart)
+        carts = self.library.list()
+        cart_pos = (
+            next((i + 1 for i, c in enumerate(carts) if cart is not None and c.cart_id == cart.cart_id), 0)
+            if carts
+            else 0
+        )
+        cart_lbl = f"{cart.name} ({cart_pos}/{len(carts)})" if cart is not None else "(no cart)"
+        cheat_lbl = f"{cheat.code} · {cheat.name}" if cheat is not None else "(no cheat codes)"
+
+        fields: list[_GenieField] = [
+            _GenieField("cartridge", "cartridge", "cycle", cart_lbl),
+            _GenieField("cheat", "cheat code", "cycle", cheat_lbl),
+        ]
+        if cheat is not None:
+            plc = cheat.placement
+            fields.extend(
+                [
+                    _GenieField("placement", "placement mode", "cycle", plc.label),
+                    _GenieField("diffusion_host", "diffusion / unet", "cycle", plc.diffusion_host),
+                    _GenieField("encoder_host", "text enc / vlm", "cycle", plc.encoder_host),
+                    _GenieField("aux_host", "vae / pre / aux", "cycle", plc.aux_host),
+                ]
+            )
+            if plc.uses_sparks:
+                fields.extend(
+                    [
+                        _GenieField("spark_attention", "spark attention", "cycle", plc.spark_attention.upper()),
+                        _GenieField("spark_reserve", "spark reserve", "cycle", f"{plc.spark_reserve_vram_gb} GB"),
+                        _GenieField("spark_bf16", "spark bf16 fast", "bool", "ON" if plc.spark_bf16 else "OFF"),
+                        _GenieField("spark_dynamic", "gb10 dynamicvram", "bool", "ON" if plc.spark_dynamic_vram else "OFF"),
+                    ]
+                )
+
+        is_booted = (
+            self.deck is not None
+            and self.deck.booted
+            and self.deck.inserted is not None
+            and cart is not None
+            and self.deck.inserted.cart_id == cart.cart_id
+        )
+        apply_lbl = "★ APPLY & HOT-SWAP" if is_booted else "★ APPLY & ARM CHEAT"
+        fields.append(_GenieField("apply", apply_lbl, "action", "save placement & activate"))
+        fields.append(_GenieField("new_cheat", "+ NEW CHEAT CODE", "action", "mint cart-unique XXXX-XXXX"))
+        fields.append(_GenieField("refresh_hosts", "↻ AUDIT VRAM HOSTS", "action", "check 5060 Ti + spark-a + spark-b"))
+        return fields
+
+    def _adjust(self, field: _GenieField, delta: int) -> str:
+        k = field.key
+        if k == "cartridge":
+            self.cycle_cartridge(delta)
+            return "loaded"
+        if k == "cheat":
+            self.cycle_cheat(delta)
+            return "nav"
+        if k == "placement":
+            self._update_cheat_placement(
+                lambda c: c.with_placement(
+                    placement_preset(str(self._step(COMPUTE_PLACEMENTS, c.placement.mode, delta)))
+                )
+            )
+            return "edit"
+        if k == "diffusion_host":
+            self._update_cheat_placement(
+                lambda c: c.with_placement(
+                    replace(c.placement, diffusion_host=str(self._step(_DIFFUSION_HOSTS, c.placement.diffusion_host, delta)))
+                )
+            )
+            return "edit"
+        if k == "encoder_host":
+            self._update_cheat_placement(
+                lambda c: c.with_placement(
+                    replace(c.placement, encoder_host=str(self._step(_SINGLE_HOSTS, c.placement.encoder_host, delta)))
+                )
+            )
+            return "edit"
+        if k == "aux_host":
+            self._update_cheat_placement(
+                lambda c: c.with_placement(
+                    replace(c.placement, aux_host=str(self._step(_SINGLE_HOSTS, c.placement.aux_host, delta)))
+                )
+            )
+            return "edit"
+        if k == "spark_attention":
+            self._update_cheat_placement(
+                lambda c: c.with_placement(
+                    replace(c.placement, spark_attention=str(self._step(SPARK_ATTENTIONS, c.placement.spark_attention, delta)))
+                )
+            )
+            return "edit"
+        if k == "spark_reserve":
+            self._update_cheat_placement(
+                lambda c: c.with_placement(
+                    replace(c.placement, spark_reserve_vram_gb=int(self._step(_RESERVE_PRESETS, c.placement.spark_reserve_vram_gb, delta)))  # type: ignore[arg-type]
+                )
+            )
+            return "edit"
+        if k == "spark_bf16":
+            self._update_cheat_placement(
+                lambda c: c.with_placement(replace(c.placement, spark_bf16=not c.placement.spark_bf16))
+            )
+            return "edit"
+        if k == "spark_dynamic":
+            self._update_cheat_placement(
+                lambda c: c.with_placement(replace(c.placement, spark_dynamic_vram=not c.placement.spark_dynamic_vram))
+            )
+            return "edit"
+        return "noop"
+
+    def handle_key(self, key: str, data: str = "") -> str | None:
+        k = (key or "").lower()
+
+        # Inline new Cheat Code name typing
+        if self.creating:
+            if k in ("escape", "esc"):
+                self.creating = False
+                self.draft_name = ""
+                return "menu-back"
+            if k in ("enter", "return"):
+                created = self.mint_cheat_code(self.draft_name)
+                self.creating = False
+                self.draft_name = ""
+                return "cheat-created" if created is not None else "noop"
+            if k in ("backspace", "ctrl-h"):
+                self.draft_name = self.draft_name[:-1]
+                return "edit"
+            ch = data if data else (key if len(key) == 1 else "")
+            if ch and ch.isprintable() and len(self.draft_name) < 36:
+                self.draft_name += ch
+                return "edit"
+            return "noop"
+
+        # Inline catalog search typing
+        if self.search_active:
+            if k in ("escape", "esc"):
+                self.search_active = False
+                if self.search_query:
+                    self.search_query = ""
+                    self.catalog_index = 0
+                return "menu-back"
+            if k in ("enter", "return", "down"):
+                self.search_active = False
+                self.focus_zone = "catalog"
+                self.catalog_index = 0
+                return "nav"
+            if k in ("backspace", "ctrl-h"):
+                self.search_query = self.search_query[:-1]
+                self.catalog_index = 0
+                return "edit"
+            ch = data if data else (key if len(key) == 1 else "")
+            if ch and ch.isprintable() and len(self.search_query) < 32:
+                self.search_query += ch
+                self.catalog_index = 0
+                return "edit"
+            return "noop"
+
+        if k in ("escape", "esc"):
+            if self.focus_zone == "catalog":
+                self.focus_zone = "workshop"
+                return "menu-back"
+            self.focused = False
+            return "unfocus"
+
+        if k == "/":
+            self.focus_zone = "catalog"
+            self.search_active = True
+            return "edit"
+
+        if k == "tab":
+            self.focus_zone = "catalog" if self.focus_zone == "workshop" else "workshop"
+            return "nav"
+
+        if k in ("[", "]"):
+            self.cycle_cartridge(-1 if k == "[" else 1)
+            return "loaded"
+
+        if self.focus_zone == "catalog":
+            cart = self._current_cart()
+            groups = self.available_groups(cart)
+            if k == "left" and len(groups) > 1:
+                idx = groups.index(self.group_filter) if self.group_filter in groups else 0
+                self.group_filter = groups[(idx - 1) % len(groups)]
+                self.catalog_index = 0
+                self.catalog_scroll = 0
+                return "nav"
+            if k == "right" and len(groups) > 1:
+                idx = groups.index(self.group_filter) if self.group_filter in groups else 0
+                self.group_filter = groups[(idx + 1) % len(groups)]
+                self.catalog_index = 0
+                self.catalog_scroll = 0
+                return "nav"
+            items = self.filtered_cheats(cart)
+            if not items:
+                return "noop"
+            if k in ("up", "k"):
+                self.catalog_index = (self.catalog_index - 1) % len(items)
+                self.selected_cheat_code = items[self.catalog_index].code
+                return "nav"
+            if k in ("down", "j"):
+                self.catalog_index = (self.catalog_index + 1) % len(items)
+                self.selected_cheat_code = items[self.catalog_index].code
+                return "nav"
+            if k in ("enter", "return", " "):
+                chosen = items[min(self.catalog_index, len(items) - 1)]
+                self.selected_cheat_code = chosen.code
+                self.apply_selected_cheat()
+                return "cheat-swap"
+            ch = data if data else (key if len(key) == 1 else "")
+            if ch and ch.isprintable() and ch.lower() not in ("j", "k", " "):
+                self.search_active = True
+                self.search_query += ch
+                self.catalog_index = 0
+                return "edit"
+            return None
+
+        # Workshop zone
+        fields = self._fields()
+        self.cursor = max(0, min(self.cursor, len(fields) - 1))
+        cur = fields[self.cursor]
+        if k in ("up", "k"):
+            self.cursor = (self.cursor - 1) % len(fields)
+            return "nav"
+        if k in ("down", "j"):
+            self.cursor = (self.cursor + 1) % len(fields)
+            return "nav"
+        if k == "left":
+            return self._adjust(cur, -1) if cur.kind in ("cycle", "bool") else "noop"
+        if k == "right":
+            return self._adjust(cur, 1) if cur.kind in ("cycle", "bool") else "noop"
+        if k in ("enter", "return", " "):
+            if cur.key == "apply":
+                return "cheat-swap" if self.apply_selected_cheat() is not None else "noop"
+            if cur.key == "new_cheat":
+                self.creating = True
+                self.draft_name = ""
+                return "edit"
+            if cur.key == "refresh_hosts":
+                if self._on_refresh_hosts is not None:
+                    self._on_refresh_hosts()
+                self.status_message = "Refreshed VRAM host model inventory (5060 Ti · spark-a · spark-b)"
+                return "select"
+            if cur.kind in ("cycle", "bool"):
+                return self._adjust(cur, 1)
+        return None
+
+    # -- rendering -----------------------------------------------------------
+    def _audit_bento(self, box_w: int, cart: CartridgeSpec | None, cheat: CheatCode | None) -> list[str]:
+        inner_w = max(16, int(box_w) - 4)
+        theme = get_active_theme()
+        cream = fg_hex(theme.cream)
+        red = fg_hex(theme.primary)
+        blue = fg_hex(_CHEAT_BLUE_HEX)
+        muted = default_role_sgr("muted")
+        ok = default_role_sgr("ok")
+        warn = default_role_sgr("warn")
+
+        # Mini ROM Genie badge (red + lime green outline + white Tanukura)
+        badge = (
+            f"{_GENIE_SHELL_FG}┃{ANSI_RESET}"
+            f"{_GENIE_RED_BG} {_GENIE_LIME_FG}┏{_GENIE_LIME_BG}{ANSI_BOLD}{_GENIE_RED_FG} ROM GENIE {ANSI_NORMAL_INTENSITY}"
+            f"{_GENIE_RED_BG}{_GENIE_LIME_FG}┓  {ANSI_BOLD}{_GENIE_WHITE_FG}Tanukura{ANSI_NORMAL_INTENSITY} {ANSI_RESET}"
+            f"{_GENIE_SHELL_FG}┃{ANSI_RESET}"
+        )
+        body: list[str] = [_pad(badge, inner_w), ""]
+
+        if cheat is None:
+            body.append(_pad(f"{muted}No Cheat Code selected.{ANSI_RESET}", inner_w))
+            return _bento_box("検", "HOST AUDIT & API", body, box_w, active=False)
+
+        body.append(_pad(f"{ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  {cream}{cheat.name}{ANSI_RESET}", inner_w))
+        sz = f" · ~{cheat.size_gb:.1f} GB" if cheat.size_gb > 0 else ""
+        body.append(_pad(f"{muted}[{cheat.group}]{sz} · {cheat.placement.label}{ANSI_RESET}", inner_w))
+        body.append("")
+
+        body.append(_pad(f"{ANSI_BOLD}{red}VRAM HOST MODEL AUDIT{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+        audits = self.audit_cheat(cart, cheat)
+        if not audits:
+            body.append(_pad(f"{muted}no VRAM targets declared{ANSI_RESET}", inner_w))
+        for audit in audits:
+            line_sgr = warn if audit.has_warning else ok
+            if audit.missing and audit.reachable:
+                body.append(_pad(f"{line_sgr}⚠ MISSING on {audit.display_host} ({audit.present}/{audit.total}):{ANSI_RESET}", inner_w))
+                for m_name in audit.missing[:3]:
+                    body.append(_pad(f"  {warn}• {m_name}{ANSI_RESET}", inner_w))
+                if len(audit.missing) > 3:
+                    body.append(_pad(f"  {muted}+{len(audit.missing) - 3} more missing{ANSI_RESET}", inner_w))
+            else:
+                body.append(_pad(f"{line_sgr}{audit.summary_line()}{ANSI_RESET}", inner_w))
+
+        body.append("")
+        body.append(_pad(f"{ANSI_BOLD}{red}COMPUTE SPLIT{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+        body.append(_pad(f"{cream}{cheat.placement.role_map_summary()}{ANSI_RESET}", inner_w))
+        if cheat.placement.uses_sparks:
+            flags = " ".join(cheat.placement.spark_cli_flags())
+            body.append(_pad(f"{muted}GB10: {flags}{ANSI_RESET}", inner_w))
+
+        body.append("")
+        body.append(_pad(f"{ANSI_BOLD}{red}AGENT API & MCP{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+        ai = cheat.agent_interface
+        if ai.is_configured:
+            if ai.api_base:
+                body.append(_pad(f"{muted}API  {cream}{ai.api_base} ({ai.scope}){ANSI_RESET}", inner_w))
+            if ai.mcp_command:
+                body.append(_pad(f"{muted}MCP  {cream}{ai.mcp_command}{ANSI_RESET}", inner_w))
+            body.append(_pad(f"{muted}AUTH {ok}{ai.auth_mode}{muted} · {ai.callers}{ANSI_RESET}", inner_w))
+        else:
+            body.append(_pad(f"{muted}(no app API/MCP declared){ANSI_RESET}", inner_w))
+
+        return _bento_box("検", "HOST AUDIT & API", body, box_w, active=any(a.has_warning for a in audits))
+
+    def _catalog_bento(self, box_w: int, cart: CartridgeSpec | None, max_body_rows: int) -> list[str]:
+        inner_w = max(24, int(box_w) - 4)
+        theme = get_active_theme()
+        cream = fg_hex(theme.cream)
+        red = fg_hex(theme.primary)
+        blue = fg_hex(_CHEAT_BLUE_HEX)
+        muted = default_role_sgr("muted")
+        ok = default_role_sgr("ok")
+        cat_active = self.focused and self.focus_zone == "catalog"
+
+        if cart is None:
+            return _bento_box("覧", "CHEAT CODE CATALOG", [_pad(f"{muted}No cartridge found.{ANSI_RESET}", inner_w)], box_w)
+
+        all_codes = cart.cheat_codes
+        groups = self.available_groups(cart)
+        if self.group_filter not in groups:
+            self.group_filter = "ALL"
+        filtered = self.filtered_cheats(cart)
+
+        caret = f"{red}█{ANSI_RESET}" if (cat_active and self.search_active) else ""
+        q_txt = (
+            f"{ANSI_BOLD}{cream}{self.search_query}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}{caret}"
+            if (self.search_query or caret)
+            else f"{muted}press / to search {len(all_codes)} templates (name, model, group, placement)...{ANSI_RESET}"
+        )
+        s_lbl = f"{ANSI_BOLD}{red}SEARCH{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if self.search_active else f"{muted}SEARCH{ANSI_RESET}"
+        body: list[str] = [_pad(f"{s_lbl}  [ {q_txt} ]", inner_w)]
+
+        from tanukura_tui.console_deck import _wrap_group_pills
+        from tanukura_tui.ui import visual_cell_width
+
+        pills: list[tuple[str, int]] = []
+        for grp in groups:
+            cnt = len(all_codes) if grp == "ALL" else sum(1 for c in all_codes if c.group == grp)
+            lbl = f"{grp} ({cnt})"
+            if grp == self.group_filter:
+                pills.append((f"{ANSI_BOLD}{blue}[{lbl}]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", visual_cell_width(f"[{lbl}]")))
+            else:
+                pills.append((f"{muted}{lbl}{ANSI_RESET}", visual_cell_width(lbl)))
+        group_lines = _wrap_group_pills(pills, inner_w, prefix_styled=f"{muted}GROUPS{ANSI_RESET}  ", prefix_w=8)
+        body.extend(group_lines)
+        body.append(_pad(f"{muted}{'─' * inner_w}{ANSI_RESET}", inner_w))
+
+        self.catalog_index = max(0, min(self.catalog_index, max(0, len(filtered) - 1)))
+        list_budget = max(4, max_body_rows - 3 - len(group_lines))
+        if self.catalog_index < self.catalog_scroll:
+            self.catalog_scroll = self.catalog_index
+        elif self.catalog_index >= self.catalog_scroll + list_budget:
+            self.catalog_scroll = self.catalog_index - list_budget + 1
+
+        active_code = cart.active_cheat_code
+        if not filtered:
+            body.append(_pad(f"  {muted}No Cheat Codes match '{self.search_query}' in {self.group_filter}{ANSI_RESET}", inner_w))
+        else:
+            window = filtered[self.catalog_scroll : self.catalog_scroll + list_budget]
+            for offset, cheat in enumerate(window):
+                idx = self.catalog_scroll + offset
+                selected = cat_active and idx == self.catalog_index
+                ptr = f"{ANSI_BOLD}{red}▸{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if selected else " "
+                star = f"{ok}★{ANSI_RESET}" if cheat.code == active_code else f"{muted}·{ANSI_RESET}"
+                sz = f"{cheat.size_gb:.0f}G · " if cheat.size_gb >= 1.0 else ""
+                row = (
+                    f"{ptr} {star} {ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
+                    f"{cream}{cheat.name}{ANSI_RESET}  "
+                    f"{muted}[{cheat.group}]  {sz}{cheat.placement.label}{ANSI_RESET}"
+                )
+                body.append(_pad(row, inner_w))
+
+        title = (
+            f"CHEAT CODE CATALOG ({len(filtered)}/{len(all_codes)}) · FOCUS"
+            if cat_active
+            else f"CHEAT CODE CATALOG ({len(filtered)}/{len(all_codes)})"
+        )
+        return _bento_box("覧", title, body, box_w, active=cat_active)
+
+    def render(self, width: int, height: int) -> list[str]:
+        return self.render_at(width, height, origin=None)
+
+    def render_at(self, width: int, height: int, origin: tuple[int, int] | None = None) -> list[str]:
+        w = max(8, int(width))
+        h = max(3, int(height))
+        theme = get_active_theme()
+        cream = fg_hex(theme.cream)
+        red = fg_hex(theme.primary)
+        muted = default_role_sgr("muted")
+        ok = default_role_sgr("ok")
+
+        cart = self._current_cart()
+        cheat = self._current_cheat(cart)
+        ws_active = self.focused and self.focus_zone == "workshop"
+
+        from tanukura_tui.ui import get_bento_gap_cols, get_bento_gap_rows, get_bento_spacing
+
+        side_audit = w >= LEGEND_MIN_SIDE_BY_SIDE_WIDTH and h >= 16
+        audit_w_target = max(LEGEND_OUTER_WIDTH, 40)
+        gap_cols = min(get_bento_gap_cols(), max(1, w - audit_w_target - 26)) if side_audit else LEGEND_GAP_COLS
+        if side_audit:
+            audit_w = audit_w_target
+            avail_main = max(24, w - audit_w - gap_cols - 2)
+            box_w = min(avail_main, BENTO_MAX_OUTER_WIDTH)
+            pair_w = box_w + gap_cols + audit_w
+            pad_left = max(1, (w - pair_w) // 2)
+            audit_x = pad_left + box_w + gap_cols
+            cat_w = pair_w
+        else:
+            audit_w = 0
+            avail_main = max(8, w - 2) if (origin is not None and w >= 24) else w
+            box_w = min(avail_main, BENTO_MAX_OUTER_WIDTH)
+            pad_left = max(0, (w - box_w) // 2)
+            audit_x = 0
+            cat_w = box_w
+
+        inner_w = max(12, box_w - 4)
+        fields = self._fields()
+        self.cursor = max(0, min(self.cursor, len(fields) - 1))
+
+        ws_body: list[str] = [
+            _pad(
+                f"{muted}Configure per-cart {cream}Cheat Codes{muted}, Spark/5060 Ti placement & VRAM checks ({cream}Tab{muted} catalog){ANSI_RESET}",
+                inner_w,
+            ),
+            "",
+        ]
+        lbl_w = min(18, max(12, inner_w // 4))
+        for idx, fld in enumerate(fields):
+            selected = ws_active and idx == self.cursor
+            ptr = f"{ANSI_BOLD}{red}▸{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if selected else " "
+            if fld.kind == "action":
+                if idx > 0 and fields[idx - 1].kind != "action":
+                    ws_body.append("")
+                if fld.key == "new_cheat" and self.creating:
+                    ws_body.append(
+                        _pad(
+                            f"{ptr} {ANSI_BOLD}{ok}NEW CHEAT:{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
+                            f"{ANSI_BOLD}{cream}{self.draft_name}{red}█{ANSI_NORMAL_INTENSITY}{ANSI_RESET}",
+                            inner_w,
+                        )
+                    )
+                    continue
+                btn = f"{ANSI_BOLD}{red}[ {fld.label} ]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if selected else f"{cream}[ {fld.label} ]{ANSI_RESET}"
+                ws_body.append(_pad(f"{ptr} {btn}  {muted}{fld.value_text}{ANSI_RESET}", inner_w))
+            else:
+                lbl_sgr = f"{ANSI_BOLD}{cream}" if selected else muted
+                lbl = f"{lbl_sgr}{fld.label:<{lbl_w}}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+                if fld.kind == "cycle":
+                    al = f"{red}◀ {ANSI_RESET}" if selected else "  "
+                    ar = f"{red} ▶{ANSI_RESET}" if selected else ""
+                    ws_body.append(_pad(f"{ptr} {lbl} {al}{ANSI_BOLD if selected else ''}{cream}{fld.value_text}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}{ar}", inner_w))
+                else:
+                    vs = ok if fld.value_text == "ON" else muted
+                    ws_body.append(_pad(f"{ptr} {lbl}   {ANSI_BOLD if selected else ''}{vs}{fld.value_text}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+
+        ws_body.append("")
+        st_sgr = ok if "★" in self.status_message else muted
+        ws_body.append(_pad(f"{st_sgr}{self.status_message}{ANSI_RESET}", inner_w))
+
+        ws_title = "ROM GENIE · CHEAT WORKSHOP · FOCUS" if ws_active else "ROM GENIE · CHEAT WORKSHOP"
+        ws_box = _bento_box("秘", ws_title, ws_body, box_w, active=ws_active)
+        audit_box = self._audit_bento(audit_w, cart, cheat) if side_audit else []
+
+        top_push = 1 if h >= 6 else 0
+        gap = 1 if get_bento_spacing() in ("compact", "normal") else max(1, get_bento_gap_rows(h))
+        top_h = max(len(ws_box), len(audit_box)) if side_audit else len(ws_box)
+        rem_h = max(8, h - top_push - top_h - gap - 2)
+        cat_box = self._catalog_bento(cat_w, cart, max_body_rows=min(18, rem_h))
+
+        total_rows = max(h, top_push + top_h + gap + len(cat_box))
+        spacer = " " * w
+        left_margin = " " * pad_left
+        mid_gap = " " * gap_cols
+        blank_ws = " " * box_w
+        lines: list[str] = [spacer] * total_rows
+        protected: list[tuple[int, int, int, int]] = []
+
+        for i in range(top_h):
+            r = top_push + i
+            w_ln = ws_box[i] if i < len(ws_box) else blank_ws
+            if side_audit:
+                a_ln = audit_box[i] if i < len(audit_box) else (" " * audit_w)
+                lines[r] = _pad(f"{left_margin}{w_ln}{mid_gap}{a_ln}", w)
+            else:
+                lines[r] = _pad(f"{left_margin}{w_ln}", w)
+        protected.append((pad_left, top_push, box_w, len(ws_box)))
+        if side_audit and audit_box:
+            protected.append((audit_x, top_push, audit_w, len(audit_box)))
+
+        cat_y0 = top_push + top_h + gap
+        for i, c_ln in enumerate(cat_box):
+            if cat_y0 + i < len(lines):
+                lines[cat_y0 + i] = _pad(f"{left_margin}{c_ln}", w)
+        protected.append((pad_left, cat_y0, cat_w, len(cat_box)))
+
+        if origin is not None:
+            lines = apply_canvas_circle_pattern(
+                lines,
+                w,
+                protected_rects=protected,
+                now_ts=self._clock(),
+                origin=origin,
+            )
+        return lines

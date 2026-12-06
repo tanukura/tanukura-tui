@@ -1,0 +1,748 @@
+"""Regression locks for `tanukura.cartridge/v1`, `rom_genie`, `TtsPanel` (`TTS`), `TENSOR` callout, and `EmulatorPanel`."""
+
+from __future__ import annotations
+
+import json
+import re
+
+from tanukura_tui.cartridge import (
+    DEVICE_LED_HEX,
+    SCHEMA_VERSION,
+    WORKFLOWS,
+    CartridgeLibrary,
+    builtin_easel_comfyui,
+    builtin_forma_forge,
+    builtin_samurai_katana,
+    cartridge_from_toml,
+    cartridge_to_toml,
+)
+from tanukura_tui.compute import ComputeDevice, ComputePanel, ComputeSample
+from tanukura_tui.console_deck import (
+    ACTIVE_CALLOUT_OFFSET_ROWS,
+    ConsoleDeckState,
+    TtsPanel,
+)
+from tanukura_tui.emulator_view import EmulatorPanel
+from tanukura_tui.rom_genie import (
+    COMFYUI_GROUPS,
+    COMPUTE_PLACEMENTS,
+    HostModelAudit,
+    generate_cheat_hex_code,
+    group_cheat_codes,
+    parse_comfyui_workflow_json,
+    placement_preset,
+    search_cheat_codes,
+)
+from tanukura_tui.rom_genie_view import RomGeniePanel
+from tanukura_tui.ui import visual_cell_width
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip(text: str) -> str:
+    return _ANSI.sub("", text)
+
+
+def test_samurai_katana_round_trips_through_cartridge_toml(tmp_path) -> None:
+    """`tanukura.cartridge/v1` TOML serializes & reloads `SAMURAI-KATANA` + ROM Genie codes losslessly."""
+    spec = builtin_samurai_katana()
+    assert spec.name == "SAMURAI-KATANA"
+    assert spec.workflow == "3-tier-hybrid"
+    assert spec.application == ""
+    assert spec.schema == SCHEMA_VERSION
+    assert spec.role_by_name("compiler").model == "DeepSeek-V4.1-Flash-1017"
+    assert spec.role_by_name("executor").model == "prism-ml/bonsai-27b"
+    assert spec.safety.preserve_warm_cluster is True
+    assert spec.active_cheat is not None
+
+    raw = cartridge_to_toml(spec)
+    assert 'schema = "tanukura.cartridge/v1"' in raw
+    parsed = cartridge_from_toml(raw)
+    assert parsed.name == spec.name
+    assert parsed.workflow == spec.workflow
+    assert parsed.application == spec.application
+    assert parsed.roles == spec.roles
+    assert parsed.router == spec.router
+    assert parsed.compiler == spec.compiler
+    assert parsed.safety == spec.safety
+    assert parsed.cheat_codes == spec.cheat_codes
+    assert parsed.active_cheat_code == spec.active_cheat_code
+
+    # Library seeds SAMURAI-KATANA and loads custom blasted cartridges from disk.
+    lib = CartridgeLibrary(tmp_path)
+    assert (tmp_path / "samurai-katana.cart.toml").is_file()
+    assert [c.name for c in lib.list()] == ["SAMURAI-KATANA"]
+
+
+def test_tensor_tab_shows_compact_active_cart_callout_and_moves_bentos_up() -> None:
+    """On `TENSOR`, the Console Deck moved to `TTS`; Bentos & Legend sit up top right under the 3-row callout."""
+    now = [10.0]
+    deck = ConsoleDeckState(CartridgeLibrary(), clock=lambda: now[0])
+    deck.insert(builtin_easel_comfyui())
+    panel = ComputePanel(clock=lambda: now[0], console_deck=deck)
+    panel.push(
+        ComputeSample(
+            devices=(ComputeDevice("NVIDIA GeForce RTX 5060 Ti", sm_pct=8, vram_used_gb=3.4, vram_total_gb=16),)
+        )
+    )
+    rendered = panel.render_at(146, 40, origin=(40, 2))
+    plain = [_strip(row) for row in rendered]
+    assert all(visual_cell_width(row) == 146 for row in rendered)
+
+    callout_top = next(i for i, row in enumerate(plain) if "╭─ 機 ACTIVE CARTRIDGE" in row)
+    bento_top = next(i for i, row in enumerate(plain) if "╭─ 器 LOCAL GPU" in row)
+    legend_top = next(i for i, row in enumerate(plain) if "╭─ 凡 LEGEND" in row)
+
+    assert callout_top == 1
+    assert bento_top == legend_top == 1 + ACTIVE_CALLOUT_OFFSET_ROWS == 5
+
+    joined = "\n".join(plain)
+    assert "EASEL-COMFYUI" in joined
+    assert "1991-001E" in joined
+    assert "CONTROLS" not in joined
+    assert "off" in joined and "ready" in joined and "ok/on" in joined and "warn" in joined and "crit" in joined
+
+
+def test_tts_panel_renders_tanukura_tensor_system_rom_genie_and_cheat_browser() -> None:
+    """`TTS` renders TANUKURA TENSOR SYSTEM, permanent ROM Genie art, no top-lip cart title, and Cheat Browser."""
+    now = [100.0]
+    deck = ConsoleDeckState(CartridgeLibrary(), clock=lambda: now[0])
+    tts = TtsPanel(deck, clock=lambda: now[0])
+    assert deck.led_state == "off"
+    assert deck.inserted is None
+
+    # Open CARTRIDGES in MENU and select SAMURAI-KATANA.
+    deck.focused = True
+    assert tts.handle_key("enter") == "open-cartridges"
+    assert deck.menu_view == "cartridges"
+    assert tts.handle_key("enter") == "inserted"
+    assert deck.inserted is not None and deck.inserted.name == "SAMURAI-KATANA"
+    assert deck.led_state == "ready"
+    assert deck.slide_progress(100.0) == 0.0
+    assert 0.0 < deck.slide_progress(100.2) < 1.0
+    assert deck.slide_progress(101.0) == 1.0
+
+    # Seated frame displays TANUKURA TENSOR SYSTEM, ROM GENIE + Tanukura logo, TANUKURA || TENSOR SYSTEM,
+    # clean top lip (no title on top border of cart), red ROM GENIE + blue Cheat Code on right, and Cheat Browser!
+    now[0] = 101.0
+    raw_lines = tts.render_at(146, 46, origin=(40, 2))
+    assert all(visual_cell_width(row) == 146 for row in raw_lines)
+    plain_rows = [_strip(ln) for ln in raw_lines]
+    plain = "\n".join(plain_rows)
+    assert "╭─ 機 TANUKURA TENSOR SYSTEM" in plain
+    assert "TANUKURA || TENSOR SYSTEM" in plain
+    assert "TANUKURA // TENSOR DECK" not in plain
+    assert "ROM GENIE" in plain
+    assert "Tanukura" in plain
+    assert "Cheat Code" in plain
+    assert "╭─ 秘 ROM GENIE · CHEAT CODES" in plain
+    assert "▓" in plain and "▒" in plain and "░" in plain and "≡" in plain
+    assert "◉ READY" in plain
+    # Top lip of cartridge has NO duplicate title (`╭══════════════════════════╮`)
+    top_lip = next(r for r in plain_rows if "╭══════" in r)
+    assert "SAMURAI-KATANA" not in top_lip
+    # Bottom cartridge slot inside the console chassis stays blank
+    bay_row = next(r for r in plain_rows if "║▒▒▒▒" in r)
+    assert "SAMURAI-KATANA" not in bay_row
+    # Console legs sit near the outer left & right edges of the chassis
+    chassis_bot = next(r for r in plain_rows if "╚══" in r)
+    feet_row = next(r for r in plain_rows if "┴┴" in r)
+    assert abs(feet_row.index("┴┴") - chassis_bot.index("╚")) <= 3
+    assert abs(feet_row.rindex("┴┴") - (chassis_bot.rindex("╝") - 1)) <= 3
+    assert set(DEVICE_LED_HEX) == {"off", "ready", "ok", "warn", "crit"}
+
+    # Boot -> live health warn/crit -> eject
+    assert tts.handle_key("enter") == "boot"
+    assert deck.booted is True and deck.led_state == "ok"
+    deck.sync_live_health(ComputeSample(devices=(ComputeDevice("gpu0", throttled=True),)))
+    assert deck.led_state == "warn"
+    deck.sync_live_health(ComputeSample(devices=(ComputeDevice("gpu0", oom_kills=1),)))
+    assert deck.led_state == "crit"
+    deck.eject()
+    assert deck.inserted is None and deck.led_state == "off"
+
+
+def test_selecting_every_builtin_cartridge_never_crashes_tts_or_tensor(tmp_path) -> None:
+    """Selecting SAMURAI-KATANA, EASEL-COMFYUI, or FORMA-FORGE never raises (locks out prior status_note crash)."""
+    lib = CartridgeLibrary(tmp_path)
+    for spec in (builtin_samurai_katana(), builtin_easel_comfyui(), builtin_forma_forge()):
+        lib.save(spec)
+    deck = ConsoleDeckState(lib, clock=lambda: 500.0)
+    tts = TtsPanel(deck, clock=lambda: 500.0)
+    panel = ComputePanel(clock=lambda: 500.0, console_deck=deck)
+
+    for spec in (builtin_samurai_katana(), builtin_easel_comfyui(), builtin_forma_forge()):
+        deck.insert(spec)
+        tts_rows = tts.render_at(146, 46, origin=(40, 2))
+        ten_rows = panel.render_at(146, 32, origin=(40, 2))
+        assert all(visual_cell_width(r) == 146 for r in tts_rows)
+        assert all(visual_cell_width(r) == 146 for r in ten_rows)
+        assert spec.name in "\n".join(_strip(r) for r in tts_rows)
+        assert spec.name in "\n".join(_strip(r) for r in ten_rows)
+
+
+def test_rom_genie_comfyui_groups_parser_search_and_unique_hex_codes(tmp_path) -> None:
+    """ComfyUI cart spans all groups, parses real workflow JSON + local API/MCP, searches & mints unique codes."""
+    easel = builtin_easel_comfyui()
+    assert easel.workflow == "single-node"
+    assert easel.application == "comfyui"
+    assert WORKFLOWS == ("3-tier-hybrid", "tp-cluster", "single-node")
+
+    # Covers Image, ControlNet, 3D Model, Video, Audio, LLM, Utility, and Characters & Brand
+    groups_present = {g for g, _ in group_cheat_codes(easel.cheat_codes)}
+    for required_group in COMFYUI_GROUPS:
+        assert required_group in groups_present
+
+    # Every Cheat Code carries a unique XXXX-XXXX hex code and local/LAN ComfyUI API + MCP contract
+    codes = [c.code for c in easel.cheat_codes]
+    assert len(codes) == len(set(codes))
+    assert all(re.fullmatch(r"[0-9A-F]{4}-[0-9A-F]{4}", c) for c in codes)
+    anima = easel.cheat_by_code("1991-001E")
+    assert anima is not None and "Anima" in anima.name
+    assert anima.agent_interface.scope == "local-lan"
+    assert anima.agent_interface.api_base == "http://127.0.0.1:8189"
+    assert anima.agent_interface.mcp_command == "comfy mcp"
+    assert anima.agent_interface.auth_mode == "none-local"
+
+    # Search filters by name, model, group, or code
+    assert any(c.code == "1991-001E" for c in search_cheat_codes(easel.cheat_codes, "anima"))
+    assert all(c.group == "ControlNet" for c in search_cheat_codes(easel.cheat_codes, "", group="ControlNet"))
+
+    # Mint a brand-new cart-unique Cheat Code interactively and verify persistence
+    lib = CartridgeLibrary(tmp_path)
+    lib.save(easel)
+    deck = ConsoleDeckState(lib)
+    deck.insert(easel)
+    created = deck.create_cheat_code("My Custom Anime Upscale")
+    assert created is not None
+    assert re.fullmatch(r"[0-9A-F]{4}-[0-9A-F]{4}", created.code)
+    assert created.code not in codes
+    assert deck.active_cheat is not None and deck.active_cheat.code == created.code
+
+    # Parse a real ComfyUI workflow JSON with subgraphs, properties.models & custom cnr_id
+    sample_wf = json.dumps(
+        {
+            "id": "test-wf",
+            "nodes": [{"id": 1, "type": "SaveImage", "properties": {"cnr_id": "comfy-core"}}],
+            "links": [[1, 1, 0, 2, 0, "IMAGE"]],
+            "definitions": {
+                "subgraphs": [
+                    {
+                        "nodes": [
+                            {
+                                "id": 2,
+                                "type": "UNETLoader",
+                                "properties": {
+                                    "cnr_id": "comfyui-anima-nodes",
+                                    "models": [
+                                        {
+                                            "name": "anima-base-v1.0.safetensors",
+                                            "directory": "diffusion_models",
+                                            "url": "https://huggingface.co/circlestone-labs/Anima/resolve/main/anima.safetensors",
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                        "links": [[2, 2, 0, 3, 0, "MODEL"]],
+                    }
+                ]
+            },
+        }
+    )
+    parsed = parse_comfyui_workflow_json(sample_wf, name="Parsed Anima", group="Image", template_id="parsed_anima")
+    assert parsed.node_count == 2 and parsed.link_count == 2
+    assert parsed.custom_nodes == ("comfyui-anima-nodes",)
+    assert parsed.required_model_paths == ("diffusion_models/anima-base-v1.0.safetensors",)
+    assert parsed.agent_interface.api_base == "http://127.0.0.1:8189"
+    assert generate_cheat_hex_code("easel-comfyui", "x", existing_codes=codes) not in codes
+
+
+def test_emulator_blasts_custom_cartridges_across_all_three_workflows(tmp_path) -> None:
+    """`EMULATOR` cycles through saved cartridges, edits/blasts/deletes them, and renders all 3 workflows."""
+    lib = CartridgeLibrary(tmp_path)
+    emu = EmulatorPanel(lib)
+    emu.focused = True
+
+    emu.name = "RONIN-BONSAI"
+    emu.workflow = "single-node"
+    emu.application = ""
+    emu.shell_color = "jade"
+    spec = emu.blast()
+    assert spec.name == "RONIN-BONSAI"
+    assert spec.workflow == "single-node"
+    assert emu.selected_cart_id == "ronin-bonsai"
+    assert (tmp_path / "ronin-bonsai.cart.toml").is_file()
+    assert [c.name for c in lib.list()] == ["SAMURAI-KATANA", "RONIN-BONSAI"]
+
+    # Cursor 0 (`saved cartridge`) cycles cleanly through saved carts & `+ NEW CARTRIDGE` with left/right!
+    emu.cursor = 0
+    assert emu.handle_key("right") == "edit"  # wraps from RONIN-BONSAI -> + NEW CARTRIDGE
+    assert emu.selected_cart_id == ""
+    assert emu.handle_key("right") == "edit"  # -> SAMURAI-KATANA
+    assert emu.selected_cart_id == "samurai-katana"
+    assert emu.name == "SAMURAI-KATANA"
+    assert emu.handle_key("right") == "edit"  # -> RONIN-BONSAI
+    assert emu.selected_cart_id == "ronin-bonsai"
+    assert emu.name == "RONIN-BONSAI"
+    assert emu.workflow == "single-node"
+
+    # Quick-cycle `[` / `]` works from non-text fields too, and deleting a custom cart removes it cleanly.
+    emu.cursor = 2  # workflow field
+    assert emu.handle_key("[") == "loaded"
+    assert emu.selected_cart_id == "samurai-katana"
+    assert emu.delete_selected_cartridge() is False  # SAMURAI-KATANA protected!
+    assert emu.handle_key("]") == "loaded"
+    assert emu.selected_cart_id == "ronin-bonsai"
+    assert emu.delete_selected_cartridge() is True
+    assert [c.name for c in lib.list()] == ["SAMURAI-KATANA"]
+
+    # TTS `←/→` on CARTRIDGES and `[` / `]` cycle directly through created carts without opening the submenu.
+    lib.save(builtin_forma_forge())
+    deck = ConsoleDeckState(lib)
+    deck.focused = True
+    deck.main_index = 0
+    assert deck.handle_key("right") == "inserted"
+    assert deck.inserted is not None and deck.inserted.name == "SAMURAI-KATANA"
+    assert deck.main_index == 0  # keeps cursor on CARTRIDGES so repeated ←/→ keeps cycling!
+    assert deck.handle_key("right") == "inserted"
+    assert deck.inserted.name == "FORMA-FORGE"
+    assert deck.handle_key("[") == "inserted"
+    assert deck.inserted.name == "SAMURAI-KATANA"
+
+    for wf in WORKFLOWS:
+        emu.workflow = wf
+        rows = emu.render_at(146, 28, origin=(40, 2))
+        assert rows
+        assert all(visual_cell_width(r) == 146 for r in rows)
+
+
+def test_forma_forge_cartridge_round_trips_and_renders_in_tts(tmp_path) -> None:
+    """`FORMA-FORGE` is `3-tier-hybrid` (`3T`) + `application="forma"`, keeping Spark TP2 & 5060 Ti separate."""
+    spec = builtin_forma_forge()
+    assert spec.name == "FORMA-FORGE"
+    assert spec.cart_id == "forma-forge"
+    assert spec.workflow == "3-tier-hybrid"
+    assert spec.application == "forma"
+    assert spec.shell_color == "indigo"
+    assert spec.safety.preserve_warm_cluster is True
+    assert spec.active_cheat is not None
+    assert spec.active_cheat.agent_interface.mcp_command.endswith("forma-mcp.exe")
+
+    compiler = spec.role_by_name("compiler")
+    executor = spec.role_by_name("executor")
+    forma = spec.role_by_name("forma")
+    assert compiler is not None and compiler.model == "DeepSeek-V4.1-Flash-1017" and compiler.target == "spark-tp2"
+    assert executor is not None and executor.model == "qwen3.5-9b" and executor.target == "spire-gpu"
+    assert executor.target != compiler.target
+    assert forma is not None and forma.engine == "forma" and forma.target == "spire-cpu"
+
+    raw = cartridge_to_toml(spec)
+    parsed = cartridge_from_toml(raw)
+    assert parsed.name == spec.name
+    assert parsed.workflow == "3-tier-hybrid"
+    assert parsed.application == "forma"
+    assert parsed.roles == spec.roles
+    assert parsed.router == spec.router
+    assert parsed.safety == spec.safety
+    assert parsed.cheat_codes == spec.cheat_codes
+
+    lib = CartridgeLibrary(tmp_path)
+    saved = lib.save(spec)
+    assert saved == tmp_path / "forma-forge.cart.toml"
+    assert saved.is_file()
+    assert [c.name for c in lib.list()] == ["SAMURAI-KATANA", "FORMA-FORGE"]
+
+    now = [200.0]
+    deck = ConsoleDeckState(lib, clock=lambda: now[0])
+    tts = TtsPanel(deck, clock=lambda: now[0])
+    deck.insert(spec)
+    now[0] = 201.0
+    rows = tts.render_at(146, 46, origin=(40, 2))
+    assert all(visual_cell_width(r) == 146 for r in rows)
+    plain = "\n".join(_strip(r) for r in rows)
+    assert "FORMA-FORGE" in plain
+    assert "DeepSeek-V4.1-Flash-1017" in plain
+    assert "qwen3.5-9b" in plain
+    assert "spire-cpu · forma · http://127.0.0.1:8080" in plain
+    assert "C0DE-1991" in plain
+
+
+def test_rom_genie_tab_loads_full_277_comfyui_catalog_placements_and_host_warnings(tmp_path) -> None:
+    """`RomGeniePanel` serves all 277 official ComfyUI templates, 6 Spark/5060 Ti placements, compact TOML, & host warnings."""
+    easel = builtin_easel_comfyui()
+    assert len(easel.cheat_codes) >= 270
+    assert COMPUTE_PLACEMENTS == (
+        "local-5060ti",
+        "spark-a",
+        "spark-b",
+        "sparks-tp",
+        "sparks-split",
+        "hybrid-5060ti-sparks",
+    )
+
+    # Compact catalog+override TOML keeps disk file tiny while round-tripping placement customizations losslessly!
+    lib = CartridgeLibrary(tmp_path)
+    lib.save(easel)
+    toml_text = (tmp_path / "easel-comfyui.cart.toml").read_text(encoding="utf-8")
+    assert 'catalog = "comfyui-official"' in toml_text
+    assert len(toml_text) < 4000
+
+    # Customize placement on Anima to `hybrid-5060ti-sparks` via RomGeniePanel and verify round-trip + GB10 flags
+    deck = ConsoleDeckState(lib)
+    deck.insert(easel)
+
+    def _fake_audit(_spec, cheat):
+        return (
+            HostModelAudit(
+                host="spark-a",
+                present=1,
+                total=4,
+                missing=("anima-base-v1.0.safetensors",),
+                reachable=True,
+            ),
+            HostModelAudit(host="spire-gpu", present=4, total=4, missing=(), reachable=True),
+        )
+
+    rg = RomGeniePanel(deck, audit_provider=_fake_audit)
+    rg.focused = True
+    rg.selected_cart_id = "easel-comfyui"
+    rg.selected_cheat_code = "1991-001E"
+
+    # Move to `placement mode` (cursor 2) and cycle from `local-5060ti` -> `spark-a` -> `spark-b` -> `sparks-tp` -> `sparks-split` -> `hybrid-5060ti-sparks`
+    rg.cursor = 2
+    for expected_mode in ("spark-a", "spark-b", "sparks-tp", "sparks-split", "hybrid-5060ti-sparks"):
+        assert rg.handle_key("right") == "edit"
+        cur_cheat = lib.get("easel-comfyui").cheat_by_code("1991-001E")
+        assert cur_cheat is not None and cur_cheat.placement.mode == expected_mode
+
+    # Reload from disk and verify override survived compact TOML round-trip
+    lib2 = CartridgeLibrary(tmp_path)
+    reloaded = lib2.get("easel-comfyui")
+    assert reloaded is not None and len(reloaded.cheat_codes) == len(easel.cheat_codes)
+    anima_reloaded = reloaded.cheat_by_code("1991-001E")
+    assert anima_reloaded is not None
+    assert anima_reloaded.placement.mode == "hybrid-5060ti-sparks"
+    assert anima_reloaded.placement.target_hosts == ("spark-a", "spire-gpu")
+    assert "--reserve-vram" in anima_reloaded.placement.spark_cli_flags()
+    assert anima_reloaded.placement.spark_env_vars()["SPARK_ATTENTION"] == "sage"
+    assert placement_preset("sparks-tp").spark_env_vars()["NCCL_SOCKET_IFNAME"] == "enp1s0f1np1"
+
+    # Renders cleanly at fixed width over Wagara with VRAM host missing-model warning visible!
+    rows = rg.render_at(146, 46, origin=(40, 2))
+    assert all(visual_cell_width(r) == 146 for r in rows)
+    plain = "\n".join(_strip(r) for r in rows)
+    assert "ROM GENIE · CHEAT WORKSHOP" in plain
+    assert "HOST AUDIT & API" in plain
+    assert "MISSING on spark-a" in plain
+    assert "anima-base-v1.0.safetensors" in plain
+    assert "CHEAT CODE CATALOG" in plain
+
+
+def test_tui_config_panel_cycles_look_theme_background_and_motion() -> None:
+    """`TuiConfigPanel` shows background-specific child option (`╰─▶`) only for the chosen Wagara background."""
+    from tanukura_tui.tui_config_view import TuiConfigPanel
+
+    changes: list[dict[str, object]] = []
+    panel = TuiConfigPanel(on_change=changes.append)
+    panel.focused = True
+    try:
+        initial = panel.current_state()
+        assert initial["background_style"] == "seigaiha"
+
+        # Default background is `seigaiha`: only `seigaiha waves` sub-option appears under wagara background
+        rows_sei = panel.render_at(146, 40, origin=(40, 2))
+        assert all(visual_cell_width(r) == 146 for r in rows_sei)
+        plain_sei = "\n".join(_strip(r) for r in rows_sei)
+        assert "╰─▶ seigaiha waves" in plain_sei
+        assert "shippō rain" not in plain_sei
+
+        # While on `seigaiha`, `w` updates wave_count, while `r` is a no-op and does NOT mutate rain_intensity
+        assert panel.handle_key("w") == "edit"
+        assert panel.current_state()["wave_count"] != initial["wave_count"]
+        assert panel.handle_key("r") == "noop"
+        assert panel.current_state()["rain_intensity"] == initial["rain_intensity"]
+
+        # Cycle look_style (row 0) & color theme (row 1)
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["look_style"] != initial["look_style"]
+        assert panel.handle_key("down") == "nav"
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["theme"] != initial["theme"]
+
+        # Move to wagara background (row 2): cycle seigaiha -> asanoha (no sub-option!)
+        assert panel.handle_key("down") == "nav"
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["background_style"] == "asanoha"
+        plain_asa = "\n".join(_strip(r) for r in panel.render_at(146, 40, origin=(40, 2)))
+        assert "╰─▶" not in plain_asa
+        assert "seigaiha waves" not in plain_asa
+        assert "shippō rain" not in plain_asa
+        waves_before = panel.current_state()["wave_count"]
+        assert panel.handle_key("w") == "noop"
+        assert panel.handle_key("r") == "noop"
+        assert panel.current_state()["wave_count"] == waves_before
+
+        # Cycle asanoha -> shippo: now ONLY `╰─▶ shippō rain` appears under wagara background!
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["background_style"] == "shippo"
+        rows_ship = panel.render_at(146, 40, origin=(40, 2))
+        assert all(visual_cell_width(r) == 146 for r in rows_ship)
+        plain_ship = "\n".join(_strip(r) for r in rows_ship)
+        assert "╰─▶ shippō rain" in plain_ship
+        assert "seigaiha waves" not in plain_ship
+
+        # Navigate down onto the contextual child row (`shippō rain`) and cycle it via right arrow
+        assert panel.handle_key("down") == "nav"
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["rain_intensity"] != initial["rain_intensity"]
+        # `w` must not touch wave_count while on shippo
+        assert panel.handle_key("w") == "noop"
+        assert panel.current_state()["wave_count"] == waves_before
+
+        # Toggle canvas animation via quick key `a`
+        assert panel.handle_key("a") == "edit"
+        assert panel.current_state()["wave_animation"] is (not initial["wave_animation"])
+        assert len(changes) == 7
+
+        # Reset to defaults restores initial settings
+        panel.reset_defaults()
+        assert panel.current_state() == initial
+    finally:
+        panel.reset_defaults()
+
+
+def test_reflective_surface_extended_fade_and_acrylic_material_canvas_effects() -> None:
+    """Reflective floor mirrors bottom rows vertically, extended fade widens edges, acrylic tints Bento interiors."""
+    from tanukura_tui.ui import (
+        apply_canvas_circle_pattern,
+        flip_braille_vertical,
+        get_active_capabilities,
+        set_active_appearance,
+    )
+
+    if get_active_capabilities().glyph_mode != "braille":
+        return
+
+    # 1. Braille vertical flip is an exact dot-row involution
+    assert flip_braille_vertical(chr(0x2800 + 0x01)) == chr(0x2800 + 0x40)
+    assert flip_braille_vertical(chr(0x2800 + 0x08)) == chr(0x2800 + 0x80)
+    assert flip_braille_vertical(chr(0x2800 + 0x02)) == chr(0x2800 + 0x04)
+    assert flip_braille_vertical(chr(0x2800 + 0x10)) == chr(0x2800 + 0x20)
+    for mask in range(256):
+        ch = chr(0x2800 + mask)
+        assert flip_braille_vertical(flip_braille_vertical(ch)) == ch
+
+    try:
+        set_active_appearance(background_id="seigaiha")
+
+        # 2. Reflective surface mirrors the 3 rows directly above the seam (vertically flipped Braille glyphs)
+        normal = [_strip(ln) for ln in apply_canvas_circle_pattern([""] * 14, 48, animate_wave=False, reflective_surface=False)]
+        reflected = [_strip(ln) for ln in apply_canvas_circle_pattern([""] * 14, 48, animate_wave=False, reflective_surface=True)]
+        # Reflect band is rows 11, 12, 13 mirroring rows 10, 9, 8
+        assert reflected[11] == "".join(flip_braille_vertical(c) for c in reflected[10])
+        assert reflected[12] == "".join(flip_braille_vertical(c) for c in reflected[9])
+        assert reflected[13] == "".join(flip_braille_vertical(c) for c in reflected[8])
+        assert reflected[11:] != normal[11:]
+
+        # 3. Extended edge fade softens columns 3..5 vs normal 2-column edge fade
+        norm_ansi = apply_canvas_circle_pattern([""] * 14, 48, animate_wave=False, extended_edge_fade=False)
+        ext_ansi = apply_canvas_circle_pattern([""] * 14, 48, animate_wave=False, extended_edge_fade=True)
+        assert ext_ansi[6] != norm_ansi[6]
+
+        # 4. Acrylic material lets frosted Wagara glyphs appear inside empty Bento interior cells, leaving text intact
+        box_lines = [
+            " " * 40,
+            " " * 4 + "╭" + "─" * 30 + "╮" + " " * 4,
+            " " * 4 + "│" + " HELLO" + " " * 24 + "│" + " " * 4,
+            " " * 4 + "│" + " " * 30 + "│" + " " * 4,
+            " " * 4 + "╰" + "─" * 30 + "╯" + " " * 4,
+            " " * 40,
+        ]
+        opaque_plain = [
+            _strip(ln)
+            for ln in apply_canvas_circle_pattern(
+                box_lines,
+                40,
+                protected_rects=[(4, 1, 32, 4)],
+                animate_wave=False,
+                acrylic_material=False,
+            )
+        ]
+        acrylic_plain = [
+            _strip(ln)
+            for ln in apply_canvas_circle_pattern(
+                box_lines,
+                40,
+                protected_rects=[(4, 1, 32, 4)],
+                animate_wave=False,
+                acrylic_material=True,
+                acrylic_opacity=65,
+            )
+        ]
+        # Opaque Bento interior row 3 stays blank spaces; acrylic interior row 3 has frosted Braille dots!
+        assert opaque_plain[3][5:35].strip() == ""
+        assert any(0x2800 <= ord(c) <= 0x28FF for c in acrylic_plain[3][5:35])
+        assert "HELLO" in acrylic_plain[2]
+    finally:
+        set_active_appearance(background_id="seigaiha")
+
+
+def test_tui_config_panel_finishes_bento_spacing_and_tensor_dashboard_controls() -> None:
+    """`TuiConfigPanel` toggles reflective/fade/acrylic/spacing & configures TENSOR Bento visibility, order, and Legend."""
+    from tanukura_tui.compute import ComputeDevice, ComputePanel, ComputeSample
+    from tanukura_tui.tui_config_view import TuiConfigPanel
+    from tanukura_tui.ui import is_tensor_bento_enabled, is_tensor_legend_enabled
+
+    panel = TuiConfigPanel()
+    panel.focused = True
+    try:
+        # 1. Contextual `acrylic opacity` sub-row appears ONLY when `acrylic material` is ON
+        plain_off = "\n".join(_strip(r) for r in panel.render_at(146, 42, origin=(40, 2)))
+        assert "acrylic opacity" not in plain_off
+        assert "TENSOR DASHBOARD" in plain_off
+
+        # Toggle reflective surface, extended edge fade, acrylic material, acrylic opacity, bento spacing
+        fields = panel._fields()
+        by_key = {f.key: idx for idx, f in enumerate(fields)}
+        panel.cursor = by_key["reflective_surface"]
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["reflective_surface"] is True
+
+        panel.cursor = by_key["extended_edge_fade"]
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["extended_edge_fade"] is True
+
+        panel.cursor = by_key["acrylic_material"]
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["acrylic_material"] is True
+
+        plain_on = "\n".join(_strip(r) for r in panel.render_at(146, 42, origin=(40, 2)))
+        assert "╰─▶ acrylic opacity" in plain_on
+        fields_on = panel._fields()
+        op_idx = next(i for i, f in enumerate(fields_on) if f.key == "acrylic_opacity")
+        panel.cursor = op_idx
+        before_op = panel.current_state()["acrylic_opacity"]
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["acrylic_opacity"] != before_op
+
+        sp_idx = next(i for i, f in enumerate(panel._fields()) if f.key == "bento_spacing")
+        panel.cursor = sp_idx
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["bento_spacing"] == "relaxed"
+
+        # 2. Tab jumps cleanly to the `TENSOR DASHBOARD` section: toggle Legend + disable & reorder Bentos!
+        assert panel.handle_key("tab") == "nav"
+        cur_fields = panel._fields()
+        assert cur_fields[panel.cursor].key == "tensor_legend"
+        assert is_tensor_legend_enabled() is True
+        assert panel.handle_key("enter") == "edit"
+        assert is_tensor_legend_enabled() is False
+
+        # Move down onto #1 (`devices`) and move it DOWN to #2 via `right`, then disable it via `enter`
+        assert panel.handle_key("down") == "nav"
+        assert panel._fields()[panel.cursor].bento_id == "devices"
+        assert panel.handle_key("right") == "edit"
+        assert panel.current_state()["tensor_bento_order"][:2] == ["cart_throughput", "devices"]
+        # Cursor follows `devices` to its new position!
+        assert panel._fields()[panel.cursor].bento_id == "devices"
+        assert panel.handle_key("enter") == "edit"
+        assert is_tensor_bento_enabled("devices") is False
+
+        # Verify `render_panel` omits Legend and disabled `devices`, and respects reordered Bentos!
+        cp = ComputePanel()
+        cp.push(
+            ComputeSample(
+                devices=(
+                    ComputeDevice(
+                        name="RTX 5060 Ti",
+                        vram_used_gb=8.0,
+                        vram_total_gb=16.0,
+                        sm_pct=44.0,
+                        power_w=120.0,
+                        power_cap_w=200.0,
+                        temp_c=55.0,
+                    ),
+                ),
+            )
+        )
+        # Re-order `power_health` above `utilization` to assert order on rendered output
+        panel.cursor = next(i for i, f in enumerate(panel._fields()) if f.bento_id == "power_health")
+        panel.handle_key("left")  # above latency
+        panel.handle_key("left")  # above utilization
+        rendered_tensor = "\n".join(_strip(r) for r in cp.render(140, 48))
+        assert "LEGEND" not in rendered_tensor
+        assert "LOCAL GPU" not in rendered_tensor
+        assert "CART THROUGHPUT" in rendered_tensor
+        assert rendered_tensor.index("POWER & HEALTH") < rendered_tensor.index("UTILIZATION")
+    finally:
+        panel.reset_defaults()
+
+
+def test_cheat_code_groups_wrap_across_lines_so_all_groups_stay_visible(tmp_path) -> None:
+    """Both `TTS` (`render_cheat_browser`) and `ROM GENIE` (`_catalog_bento`) wrap group pills across lines."""
+    from tanukura_tui.console_deck import render_cheat_browser
+    from tanukura_tui.rom_genie_view import RomGeniePanel
+
+    lib = CartridgeLibrary(tmp_path)
+    easel = builtin_easel_comfyui()
+    lib.save(easel)
+    deck = ConsoleDeckState(lib)
+    deck.insert(easel)
+    all_groups = deck.available_cheat_groups()
+    assert len(all_groups) >= 5
+
+    # Render at a compact width (72 cols) where a single line would clip trailing groups!
+    browser_plain = "\n".join(_strip(r) for r in render_cheat_browser(deck, 72, max_body_rows=20))
+    for grp in all_groups:
+        assert grp in browser_plain, f"Missing group {grp!r} in TTS cheat browser"
+
+    rg = RomGeniePanel(deck)
+    rg_plain = "\n".join(_strip(r) for r in rg._catalog_bento(72, deck.inserted, max_body_rows=20))
+    for grp in all_groups:
+        assert grp in rg_plain, f"Missing group {grp!r} in ROM GENIE catalog"
+
+
+def test_emulator_delete_custom_cart_requires_confirmation_and_supports_cancel(tmp_path) -> None:
+    """Deleting a custom cartridge from `EMULATOR` requires Y/Enter confirmation and can be cancelled with N/Esc."""
+    lib = CartridgeLibrary(tmp_path)
+    emu = EmulatorPanel(lib)
+    emu.focused = True
+
+    # Blast a custom cart
+    emu.name = "RONIN-TEST"
+    emu.blast()
+    cart_file = tmp_path / "ronin-test.cart.toml"
+    assert cart_file.is_file()
+    assert emu.selected_cart_id == "ronin-test"
+
+    # 1. Move to `delete_cart` and press Enter -> arms confirmation, does NOT delete yet!
+    del_idx = next(i for i, f in enumerate(emu._fields()) if f.key == "delete_cart")
+    emu.cursor = del_idx
+    assert emu.handle_key("enter") == "nav"
+    assert emu.confirm_delete_id == "ronin-test"
+    assert cart_file.is_file()
+    rendered_confirm = "\n".join(_strip(r) for r in emu.render(120, 32))
+    assert "CONFIRM DELETE RONIN-TEST?" in rendered_confirm
+
+    # 2. Press Esc -> cancels deletion cleanly WITHOUT unfocusing EMULATOR!
+    assert emu.handle_key("escape") == "nav"
+    assert emu.focused is True
+    assert emu.confirm_delete_id == ""
+    assert cart_file.is_file()
+
+    # 3. Press `delete` hotkey -> arms confirmation again, then `y` confirms & deletes!
+    emu.cursor = 0
+    assert emu.handle_key("delete") == "nav"
+    assert emu.confirm_delete_id == "ronin-test"
+    assert emu.handle_key("y") == "eject"
+    assert emu.confirm_delete_id == ""
+    assert not cart_file.exists()
+    assert lib.get("ronin-test") is None
+
+    # 4. Built-in SAMURAI-KATANA is still protected against `delete` hotkey
+    emu.cycle_saved_cartridge(1)
+    assert emu.selected_cart_id == "samurai-katana"
+    assert emu.handle_key("delete") == "noop"
+    assert emu.confirm_delete_id == ""
+    assert lib.get("samurai-katana") is not None

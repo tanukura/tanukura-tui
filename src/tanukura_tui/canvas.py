@@ -9,7 +9,7 @@ Key properties:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from tanukura_tui.capabilities import GlyphMode, get_active_capabilities
 from tanukura_tui.ui import (
@@ -397,3 +397,165 @@ def render_meter_bar(
     empty_cells = max(0, w - used_cells)
     track_ch = "─"
     return f"{fill_sgr}{'█' * full_cells}{partial}{track_sgr}{track_ch * empty_cells}{ANSI_RESET}"
+
+
+def _coalesce_cells(cells: Sequence[tuple[str, str]]) -> str:
+    """Join `(sgr, glyph)` cells, emitting one SGR per run so a bar is not 40 escapes long."""
+    parts: list[str] = []
+    current = ""
+    for sgr, glyph in cells:
+        if sgr != current:
+            if current:
+                parts.append(ANSI_RESET)
+            if sgr:
+                parts.append(sgr)
+            current = sgr
+        parts.append(glyph)
+    if current:
+        parts.append(ANSI_RESET)
+    return "".join(parts)
+
+
+def _fill_glyphs(ratio: float, width: int) -> tuple[list[str], int]:
+    """`width` bar glyphs for `ratio`, and how many of them are filled."""
+    total_eighths = int(round(max(0.0, min(1.0, float(ratio))) * width * 8))
+    full = min(width, total_eighths // 8)
+    rem = total_eighths % 8
+    glyphs = ["█"] * full
+    if rem and full < width:
+        glyphs.append(_BLOCK_HORIZONTAL[rem])
+    filled = len(glyphs)
+    return glyphs + ["─"] * (width - len(glyphs)), filled
+
+
+def render_threshold_meter(
+    ratio: float,
+    width: int,
+    *,
+    warn_ratio: float | None = None,
+    crit_ratio: float | None = None,
+    role: str = "ok",
+) -> str:
+    """A meter bar with the warning and critical marks drawn into it (`│`), not beside it.
+
+    A threshold beside a bar tells you where the line is but not whether you crossed it; a
+    mark inside the bar sits exactly where the fill has to reach, which is the whole point of
+    an SLO. The mark replaces the cell it lands on, so the bar stays `width` cells wide.
+    """
+    w = max(2, int(width))
+    glyphs, filled = _fill_glyphs(max(0.0, min(1.0, float(ratio))), w)
+    marks: dict[int, str] = {}
+    for mark_ratio, mark_role in ((warn_ratio, "warning"), (crit_ratio, "error")):
+        if mark_ratio is None:
+            continue
+        pos = min(w - 1, int(round(max(0.0, min(1.0, float(mark_ratio))) * (w - 1))))
+        marks[pos] = mark_role
+    fill_sgr = default_role_sgr(role)
+    track_sgr = default_role_sgr("track")
+    cells: list[tuple[str, str]] = []
+    for index, glyph in enumerate(glyphs):
+        if index in marks:
+            cells.append((default_role_sgr(marks[index]), "│"))
+        else:
+            cells.append((fill_sgr if index < filled else track_sgr, glyph))
+    return _coalesce_cells(cells)
+
+
+def render_stacked_bar(
+    values: Sequence[float],
+    width: int,
+    *,
+    roles: Sequence[str] | None = None,
+) -> str:
+    """A 100%-stacked bar: each value's share of the total, one colour per segment.
+
+    Rounding is done on the cumulative share rather than per segment, so the segments always
+    add up to `width` cells instead of drifting a cell short or long.
+    """
+    w = max(2, int(width))
+    parts = [max(0.0, float(value)) for value in values]
+    total = sum(parts)
+    track_sgr = default_role_sgr("track")
+    if total <= 0:
+        return _coalesce_cells([(track_sgr, "─")] * w)
+    palette = tuple(roles or ("primary", "secondary", "focus", "action", "ok", "warning"))
+    cells: list[tuple[str, str]] = []
+    for index, value in enumerate(parts):
+        start = int(round(sum(parts[:index]) / total * w))
+        edge = int(round(sum(parts[: index + 1]) / total * w))
+        sgr = default_role_sgr(palette[index % len(palette)])
+        cells.extend((sgr, "█") for _ in range(max(0, min(w, edge) - start)))
+    cells.extend((track_sgr, "─") for _ in range(max(0, w - len(cells))))
+    return _coalesce_cells(cells[:w])
+
+
+def render_diverging_bar(value: float, span: float, width: int, *, role: str = "focus") -> str:
+    """A zero-centred bar: positive grows right of the middle, negative left of it.
+
+    This is the one shape a waterfall needs — a cost that adds to the total and a saving that
+    takes away from it read as direction, not as two different numbers.
+    """
+    w = max(3, int(width))
+    mid = w // 2
+    limit = max(abs(float(span)), 1e-9)
+    length = min(mid, int(round(abs(float(value)) / limit * mid)))
+    bar_sgr = default_role_sgr(role)
+    cells: list[tuple[str, str]] = [(default_role_sgr("track"), "─")] * w
+    cells[mid] = (default_role_sgr("muted"), "│")
+    slots = range(mid + 1, mid + 1 + length) if float(value) >= 0 else range(mid - length, mid)
+    for slot in slots:
+        if 0 <= slot < w:
+            cells[slot] = (bar_sgr, "█")
+    return _coalesce_cells(cells)
+
+
+def render_multi_series_chart(
+    series: Mapping[str, Sequence[float]],
+    width: int,
+    height: int,
+    *,
+    roles: Sequence[str] | None = None,
+    min_val: float | None = 0.0,
+    max_val: float | None = 100.0,
+    warn_above: float | None = None,
+    crit_above: float | None = None,
+    glyph_mode: GlyphMode | None = None,
+    color_resolver: Callable[[str], str] | None = None,
+) -> list[str]:
+    """Overlay one line per series on a shared canvas — a device per colour, thresholds dotted.
+
+    Only the braille canvas can hold several series at once: `block` and `ascii` draw one
+    series per row, so they degrade to the longest series rather than pretending to overlay.
+    """
+    w = max(2, int(width))
+    h = max(1, int(height))
+    named = [(name, tuple(values)) for name, values in series.items() if values]
+    if not named:
+        return [" " * w for _ in range(h)]
+    mode = get_active_capabilities().glyph_mode if glyph_mode is None else glyph_mode
+    if mode != "braille":
+        longest = max(named, key=lambda item: len(item[1]))[1]
+        return render_series_chart(
+            longest,
+            w,
+            h,
+            glyph_mode=mode,
+            min_val=min_val,
+            max_val=max_val,
+            warn_above=warn_above,
+            crit_above=crit_above,
+            color_resolver=color_resolver,
+        )
+
+    palette = tuple(roles or ("primary", "secondary", "focus", "action", "ok", "warning"))
+    canvas = BrailleCanvas(w, h)
+    for index, (_, values) in enumerate(named):
+        canvas.plot_series(values, min_val=min_val, max_val=max_val, role=palette[index % len(palette)])
+    lo = 0.0 if min_val is None else float(min_val)
+    hi = 100.0 if max_val is None else float(max_val)
+    for threshold, role in ((warn_above, "warning"), (crit_above, "error")):
+        if threshold is None or not lo < threshold < hi:
+            continue
+        y_up = int(round(((threshold - lo) / (hi - lo)) * (canvas.dot_height - 1)))
+        canvas.draw_hline_cartesian(y_up, step=4, role=role)
+    return canvas.render_rows(color_resolver=color_resolver or default_role_sgr)

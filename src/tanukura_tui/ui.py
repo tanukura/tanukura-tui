@@ -73,6 +73,80 @@ _ACTIVE_LOOK_ID: str = DEFAULT_LOOK_STYLE_ID
 _ACTIVE_THEME: BentoTheme = BUILTIN_THEMES[DEFAULT_THEME_ID]
 _ACTIVE_BACKGROUND_ID: str = DEFAULT_BACKGROUND_ID
 _FOOTER_VERSION_TEXT: str = TANUKURA_TUI_FOOTER_LABEL
+_REFLECTIVE_SURFACE_ENABLED: bool = False
+_EXTENDED_EDGE_FADE_ENABLED: bool = False
+_ACRYLIC_MATERIAL_ENABLED: bool = False
+DEFAULT_ACRYLIC_OPACITY: int = 85
+ACRYLIC_OPACITY_ORDER: tuple[int, ...] = (50, 65, 75, 85, 95)
+_ACRYLIC_OPACITY: int = DEFAULT_ACRYLIC_OPACITY
+
+DEFAULT_BENTO_SPACING: str = "normal"
+BENTO_SPACING_ORDER: tuple[str, ...] = ("compact", "normal", "relaxed", "airy")
+BENTO_SPACING_SPECS: dict[str, dict[str, Any]] = {
+    "compact": {"label": "Compact", "h_gap": 1, "v_gap": 1, "hint": "tight 1-col / 1-row Bento gap"},
+    "normal": {"label": "Normal", "h_gap": 2, "v_gap": 0, "hint": "standard 2-col Bento spacing (Default)"},
+    "relaxed": {"label": "Relaxed", "h_gap": 4, "v_gap": 3, "hint": "roomy 4-col / 3-row Bento gap"},
+    "airy": {"label": "Airy", "h_gap": 6, "v_gap": 4, "hint": "wide 6-col / 4-row gallery gap"},
+}
+_BENTO_SPACING: str = DEFAULT_BENTO_SPACING
+
+DEFAULT_TENSOR_BENTO_ORDER: tuple[str, ...] = (
+    "devices",
+    "cart_throughput",
+    "utilization",
+    "latency",
+    "power_health",
+    "usage_cost",
+)
+TENSOR_BENTO_SPECS: dict[str, tuple[str, str]] = {
+    "devices": ("器", "DEVICES & GPUS"),
+    "cart_throughput": ("流", "CART THROUGHPUT"),
+    "utilization": ("波", "UTILIZATION"),
+    "latency": ("速", "LATENCY & QUEUE"),
+    "power_health": ("熱", "POWER & HEALTH"),
+    "usage_cost": ("金", "USAGE & COST"),
+}
+_TENSOR_BENTO_ORDER: list[str] = list(DEFAULT_TENSOR_BENTO_ORDER)
+_TENSOR_BENTO_ENABLED: dict[str, bool] = {bid: True for bid in DEFAULT_TENSOR_BENTO_ORDER}
+_TENSOR_LEGEND_ENABLED: bool = True
+_TENSOR_LEGEND_VISIBLE: bool = True
+
+
+def _build_braille_vflip_lut() -> tuple[str, ...]:
+    """Precompute O(1) vertical dot-mirror lookup table for Unicode Braille (`U+2800..U+28FF`)."""
+    out: list[str] = []
+    for mask in range(256):
+        flipped = 0
+        if mask & 0x01:
+            flipped |= 0x40
+        if mask & 0x02:
+            flipped |= 0x04
+        if mask & 0x04:
+            flipped |= 0x02
+        if mask & 0x40:
+            flipped |= 0x01
+        if mask & 0x08:
+            flipped |= 0x80
+        if mask & 0x10:
+            flipped |= 0x20
+        if mask & 0x20:
+            flipped |= 0x10
+        if mask & 0x80:
+            flipped |= 0x08
+        out.append(chr(0x2800 + flipped))
+    return tuple(out)
+
+
+_BRAILLE_VFLIP_LUT: tuple[str, ...] = _build_braille_vflip_lut()
+
+
+def flip_braille_vertical(ch: str) -> str:
+    """Vertically mirror a 2x4 Unicode Braille glyph across the horizontal axis."""
+    if len(ch) == 1:
+        code = ord(ch)
+        if 0x2800 <= code <= 0x28FF:
+            return _BRAILLE_VFLIP_LUT[code - 0x2800]
+    return ch
 
 
 def compute_pane_gutter(usable_cols: int) -> int:
@@ -898,6 +972,194 @@ def set_wave_animation_enabled(enabled: bool) -> None:
         _WAVE_ANIMATOR.reset()
 
 
+def is_reflective_surface_enabled() -> bool:
+    """Return whether the bottom reflective lacquer-surface mirror effect is enabled."""
+    return _REFLECTIVE_SURFACE_ENABLED
+
+
+def set_reflective_surface_enabled(enabled: bool) -> None:
+    """Enable or disable the bottom reflective surface mirror effect immediately."""
+    global _REFLECTIVE_SURFACE_ENABLED
+    _REFLECTIVE_SURFACE_ENABLED = bool(enabled)
+
+
+def is_extended_edge_fade_enabled() -> bool:
+    """Return whether the extended 4-side edge vignette fade is enabled."""
+    return _EXTENDED_EDGE_FADE_ENABLED
+
+
+def set_extended_edge_fade_enabled(enabled: bool) -> None:
+    """Enable or disable the extended 4-side edge vignette fade immediately."""
+    global _EXTENDED_EDGE_FADE_ENABLED
+    _EXTENDED_EDGE_FADE_ENABLED = bool(enabled)
+
+
+def is_acrylic_material_enabled() -> bool:
+    """Return whether Bento boxes render with translucent frosted acrylic glass."""
+    return _ACRYLIC_MATERIAL_ENABLED
+
+
+def set_acrylic_material_enabled(enabled: bool) -> None:
+    """Enable or disable frosted acrylic translucency behind Bento box interiors."""
+    global _ACRYLIC_MATERIAL_ENABLED
+    _ACRYLIC_MATERIAL_ENABLED = bool(enabled)
+
+
+def get_acrylic_opacity() -> int:
+    """Return active Bento acrylic opaqueness percentage (`50..95`, default `85`)."""
+    return _ACRYLIC_OPACITY
+
+
+def set_acrylic_opacity(opacity: int) -> int:
+    """Set Bento acrylic opaqueness percentage (`0..100`, default `85`); higher = more opaque."""
+    global _ACRYLIC_OPACITY
+    clamped = max(0, min(100, int(opacity)))
+    _ACRYLIC_OPACITY = clamped
+    return clamped
+
+
+def get_bento_spacing() -> str:
+    """Return active Bento box spacing preset (`compact`, `normal`, `relaxed`, `airy`)."""
+    return _BENTO_SPACING
+
+
+def set_bento_spacing(spacing: str) -> str:
+    """Set active Bento box spacing preset (`compact`, `normal`, `relaxed`, `airy`)."""
+    global _BENTO_SPACING
+    clean = (spacing or "").strip().lower()
+    if clean not in BENTO_SPACING_SPECS:
+        valid = ", ".join(BENTO_SPACING_ORDER)
+        raise ValueError(f"Unknown Bento spacing {spacing!r}. Choose from: {valid}")
+    _BENTO_SPACING = clean
+    return clean
+
+
+def get_bento_gap_cols() -> int:
+    """Return active horizontal column gap between side-by-side Bento boxes."""
+    return int(BENTO_SPACING_SPECS.get(_BENTO_SPACING, BENTO_SPACING_SPECS[DEFAULT_BENTO_SPACING])["h_gap"])
+
+
+def get_bento_gap_rows(height: int, max_gap_rows: int = 4) -> int:
+    """Return active vertical blank-row gap between stacked Bento boxes for viewport `height`."""
+    if height < 6:
+        return 0
+    spec = BENTO_SPACING_SPECS.get(_BENTO_SPACING, BENTO_SPACING_SPECS[DEFAULT_BENTO_SPACING])
+    fixed_v = int(spec["v_gap"])
+    if fixed_v > 0:
+        return min(max_gap_rows, fixed_v)
+    return min(max_gap_rows, max(1, height // 12))
+
+
+def get_tensor_bento_order() -> tuple[str, ...]:
+    """Return the active display order of Bento boxes on the `TENSOR` dashboard."""
+    return tuple(_TENSOR_BENTO_ORDER)
+
+
+def set_tensor_bento_order(order: Sequence[str]) -> tuple[str, ...]:
+    """Sanitize and set the display order of Bento boxes on the `TENSOR` dashboard."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in order:
+        bid = str(raw).strip().lower()
+        if bid in TENSOR_BENTO_SPECS and bid not in seen:
+            cleaned.append(bid)
+            seen.add(bid)
+    for bid in DEFAULT_TENSOR_BENTO_ORDER:
+        if bid not in seen:
+            cleaned.append(bid)
+            seen.add(bid)
+    _TENSOR_BENTO_ORDER[:] = cleaned
+    return tuple(_TENSOR_BENTO_ORDER)
+
+
+def move_tensor_bento(bento_id: str, delta: int) -> tuple[str, ...]:
+    """Move `bento_id` up (`delta < 0`) or down (`delta > 0`) in the `TENSOR` dashboard order."""
+    bid = (bento_id or "").strip().lower()
+    if bid not in _TENSOR_BENTO_ORDER or delta == 0:
+        return tuple(_TENSOR_BENTO_ORDER)
+    idx = _TENSOR_BENTO_ORDER.index(bid)
+    nxt = max(0, min(len(_TENSOR_BENTO_ORDER) - 1, idx + int(delta)))
+    if nxt != idx:
+        item = _TENSOR_BENTO_ORDER.pop(idx)
+        _TENSOR_BENTO_ORDER.insert(nxt, item)
+    return tuple(_TENSOR_BENTO_ORDER)
+
+
+def get_tensor_bento_enabled() -> dict[str, bool]:
+    """Return a copy of the `{bento_id: enabled}` visibility map for the `TENSOR` dashboard."""
+    return dict(_TENSOR_BENTO_ENABLED)
+
+
+def is_tensor_bento_enabled(bento_id: str) -> bool:
+    """Return whether a specific Bento box on the `TENSOR` dashboard is enabled."""
+    return bool(_TENSOR_BENTO_ENABLED.get((bento_id or "").strip().lower(), True))
+
+
+def set_tensor_bento_enabled(bento_id: str, enabled: bool) -> bool:
+    """Enable or disable a specific Bento box on the `TENSOR` dashboard."""
+    bid = (bento_id or "").strip().lower()
+    if bid not in TENSOR_BENTO_SPECS:
+        return False
+    _TENSOR_BENTO_ENABLED[bid] = bool(enabled)
+    return _TENSOR_BENTO_ENABLED[bid]
+
+
+def set_tensor_bento_enabled_map(mapping: dict[str, bool]) -> dict[str, bool]:
+    """Bulk-update `{bento_id: enabled}` for the `TENSOR` dashboard."""
+    for bid in DEFAULT_TENSOR_BENTO_ORDER:
+        if bid in mapping and isinstance(mapping[bid], bool):
+            _TENSOR_BENTO_ENABLED[bid] = mapping[bid]
+    return dict(_TENSOR_BENTO_ENABLED)
+
+
+def is_tensor_legend_enabled() -> bool:
+    """Return whether the `凡 LEGEND` feature (and `alt+l` toggle) is enabled for `TENSOR`."""
+    return _TENSOR_LEGEND_ENABLED
+
+
+def set_tensor_legend_enabled(enabled: bool) -> None:
+    """Enable or disable `凡 LEGEND` on `TENSOR` (enabling also shows it immediately)."""
+    global _TENSOR_LEGEND_ENABLED, _TENSOR_LEGEND_VISIBLE
+    _TENSOR_LEGEND_ENABLED = bool(enabled)
+    if _TENSOR_LEGEND_ENABLED:
+        _TENSOR_LEGEND_VISIBLE = True
+
+
+def is_tensor_legend_visible() -> bool:
+    """Return whether the `凡 LEGEND` box is currently shown (toggled via `alt+l`)."""
+    return _TENSOR_LEGEND_VISIBLE
+
+
+def set_tensor_legend_visible(visible: bool) -> None:
+    """Set live visibility of the `凡 LEGEND` box (used by `alt+l` show/hide)."""
+    global _TENSOR_LEGEND_VISIBLE
+    _TENSOR_LEGEND_VISIBLE = bool(visible)
+
+
+def toggle_tensor_legend_visible() -> bool:
+    """Toggle `凡 LEGEND` show/hide when legend is enabled; returns resulting shown state."""
+    global _TENSOR_LEGEND_VISIBLE
+    if not _TENSOR_LEGEND_ENABLED:
+        return False
+    _TENSOR_LEGEND_VISIBLE = not _TENSOR_LEGEND_VISIBLE
+    return _TENSOR_LEGEND_VISIBLE
+
+
+def is_tensor_legend_shown() -> bool:
+    """Return `True` when `凡 LEGEND` is both enabled in config and currently visible."""
+    return _TENSOR_LEGEND_ENABLED and _TENSOR_LEGEND_VISIBLE
+
+
+def reset_tensor_dashboard_layout() -> None:
+    """Restore default `TENSOR` Bento order, enable all boxes, and enable & show `凡 LEGEND`."""
+    global _TENSOR_LEGEND_ENABLED, _TENSOR_LEGEND_VISIBLE
+    _TENSOR_BENTO_ORDER[:] = list(DEFAULT_TENSOR_BENTO_ORDER)
+    for bid in DEFAULT_TENSOR_BENTO_ORDER:
+        _TENSOR_BENTO_ENABLED[bid] = True
+    _TENSOR_LEGEND_ENABLED = True
+    _TENSOR_LEGEND_VISIBLE = True
+
+
 def get_wave_count() -> int:
     """Return active concurrent Seigaiha wave row count (`1..4`, default `2`)."""
     return _WAVE_ANIMATOR.wave_count
@@ -1646,6 +1908,52 @@ def top_right_origin(canvas_left: int, canvas_top: int, terminal_width: int) -> 
     return int(terminal_width) - int(canvas_left), int(canvas_top)
 
 
+def _detect_bento_interior_mask(
+    grid: list[list[tuple[str, str, int]]],
+    w: int,
+    h: int,
+) -> list[list[bool]]:
+    """Return a mask of empty space cells strictly inside Bento box borders (for acrylic glass)."""
+    interior = [[False] * w for _ in range(h)]
+    active_boxes: list[tuple[int, int]] = []
+    for y in range(h):
+        row = grid[y]
+        x = 0
+        new_boxes: list[tuple[int, int]] = []
+        while x < w:
+            if row[x][0] in _BOX_TOP_LEFT:
+                rx = x + 1
+                while rx < w and row[rx][0] not in _BOX_TOP_RIGHT:
+                    rx += 1
+                if rx < w and row[rx][0] in _BOX_TOP_RIGHT:
+                    new_boxes.append((x, rx))
+                    x = rx + 1
+                    continue
+            x += 1
+
+        continuing: list[tuple[int, int]] = []
+        for lx, rx in [*active_boxes, *new_boxes]:
+            lch = row[lx][0] if lx < w else ""
+            rch = row[rx][0] if rx < w else ""
+            if lch in _BOX_SIDE_LEFT and rch in _BOX_SIDE_RIGHT:
+                is_top = lch in _BOX_TOP_LEFT and rch in _BOX_TOP_RIGHT
+                is_bot = lch in _BOX_BOT_LEFT and rch in _BOX_BOT_RIGHT
+                if not is_top and not is_bot:
+                    int_row = interior[y]
+                    for bx in range(lx + 1, rx):
+                        ch, sgr, cw = row[bx]
+                        if cw == 1 and ch == " " and "\x1b[48;" not in sgr and ";48;" not in sgr:
+                            prev_fg = bx > lx + 1 and (row[bx - 1][2] == 0 or row[bx - 1][0] != " ")
+                            next_fg = bx + 1 < rx and (row[bx + 1][2] == 0 or row[bx + 1][0] != " ")
+                            if prev_fg and next_fg:
+                                continue  # Preserve single word-separating spaces for crisp typography
+                            int_row[bx] = True
+                if not is_bot:
+                    continuing.append((lx, rx))
+        active_boxes = continuing
+    return interior
+
+
 def apply_canvas_circle_pattern(
     body_lines: Sequence[str],
     total_width: int,
@@ -1657,11 +1965,20 @@ def apply_canvas_circle_pattern(
     now_ts: float | None = None,
     animate_wave: bool | None = None,
     origin: tuple[int, int] | None = None,
+    reflective_surface: bool | None = None,
+    extended_edge_fade: bool | None = None,
+    acrylic_material: bool | None = None,
+    acrylic_opacity: int | None = None,
 ) -> list[str]:
     """Composite the active Japanese Wagara background with 4-edge + Bento fade & Seigaiha wave animation.
 
     `origin` (see `top_right_origin`) pins the pattern to the terminal's top-right corner;
     without it the pattern starts at the canvas's own top-left cell.
+    When `reflective_surface` is enabled, the bottom canvas rows act as a glossy lacquer mirror
+    that vertically flips the Braille pattern and mirrors the animation from the rows above.
+    When `extended_edge_fade` is enabled, all four edges use a wider, smoother multi-step fade.
+    When `acrylic_material` is enabled, empty interior pixels inside Bento boxes let an attenuated
+    frosted-glass hint of the Wagara pattern and live animation shine through (`acrylic_opacity` %).
     """
     thm = theme or _ACTIVE_THEME
     bg_style = background_id or _ACTIVE_BACKGROUND_ID
@@ -1718,6 +2035,22 @@ def apply_canvas_circle_pattern(
     use_wave = (bg_style != "muji") and (
         _WAVE_ANIMATOR.enabled if animate_wave is None else bool(animate_wave)
     )
+    use_reflective = (
+        _REFLECTIVE_SURFACE_ENABLED if reflective_surface is None else bool(reflective_surface)
+    )
+    use_extended = (
+        _EXTENDED_EDGE_FADE_ENABLED if extended_edge_fade is None else bool(extended_edge_fade)
+    )
+    use_acrylic = (
+        _ACRYLIC_MATERIAL_ENABLED if acrylic_material is None else bool(acrylic_material)
+    )
+    eff_opacity = max(
+        0,
+        min(100, _ACRYLIC_OPACITY if acrylic_opacity is None else int(acrylic_opacity)),
+    )
+    if eff_opacity >= 100:
+        use_acrylic = False
+
     red_mix = 0.0
     if use_wave:
         ts = time.monotonic() if now_ts is None else now_ts
@@ -1734,15 +2067,169 @@ def apply_canvas_circle_pattern(
     if divider_col is not None:
         h_edge = [min(edge, abs(x - divider_col)) for x, edge in enumerate(h_edge)]
 
-    out_lines: list[str] = []
+    # Fast path when no optional canvas finish is active (exact legacy behavior).
+    if not use_reflective and not use_extended and not use_acrylic:
+        out_lines: list[str] = []
+        for y in range(h):
+            d_top_bot = min(y + 1, h - y)
+            grid_row = grid[y]
+            blocked_row = blocked[y]
+            near_row = near_solid[y]
+            far_row = far_solid[y]
+            glyph_row = glyph_rows[y]
+            parts: list[str] = []
+            cur_sgr = ""
+
+            for x in range(w):
+                ch, sgr, cw = grid_row[x]
+                if cw == 0:
+                    continue
+                if blocked_row[x]:
+                    if sgr != cur_sgr:
+                        if cur_sgr:
+                            parts.append(ANSI_RESET)
+                        if sgr:
+                            parts.append(sgr)
+                        cur_sgr = sgr
+                    parts.append(ch)
+                    continue
+
+                dist = d_top_bot if d_top_bot < h_edge[x] else h_edge[x]
+                if dist > 1:
+                    if near_row[x]:
+                        dist = 1
+                    elif dist > 2 and far_row[x]:
+                        dist = 2
+
+                glyph = glyph_row[x]
+                if glyph == " ":
+                    if cur_sgr:
+                        parts.append(ANSI_RESET)
+                        cur_sgr = ""
+                    parts.append(" ")
+                    continue
+
+                target_sgr = sgr_by_dist[dist if dist < 3 else 3]
+                if use_wave:
+                    anim_hit = _WAVE_ANIMATOR.cell_color_override(bg_style, x + sx, y + sy, red_mix)
+                    if anim_hit is not None:
+                        inten, target_wave_rgb = anim_hit
+                        base_rgb = rgb_by_dist[dist if dist < 3 else 3]
+                        # Respect 4-edge & Bento 1-cell halo so animations duck gently into near-black next to borders!
+                        halo_atten = 0.24 if dist <= 1 else (0.64 if dist == 2 else 1.0)
+                        r_c, g_c, b_c = _lerp_rgb(base_rgb, target_wave_rgb, inten * halo_atten)
+                        target_sgr = fg_hex(f"#{r_c:02X}{g_c:02X}{b_c:02X}")
+
+                if target_sgr != cur_sgr:
+                    if cur_sgr:
+                        parts.append(ANSI_RESET)
+                    parts.append(target_sgr)
+                    cur_sgr = target_sgr
+                parts.append(glyph)
+
+            if cur_sgr:
+                parts.append(ANSI_RESET)
+            out_lines.append("".join(parts))
+
+        return out_lines
+
+    # Smooth 7-step obsidian-to-canvas_grey brightness ramp for extended fade & reflective surface.
+    _RAMP_FACTORS = (0.24, 0.38, 0.50, 0.64, 0.76, 0.89, 1.00)
+    ramp_rgb: list[tuple[int, int, int]] = []
+    ramp_sgr: list[str] = []
+    for fac in _RAMP_FACTORS:
+        rr = max(0, min(255, int(round(rgb_far[0] * fac))))
+        rg = max(0, min(255, int(round(rgb_far[1] * fac))))
+        rb = max(0, min(255, int(round(rgb_far[2] * fac))))
+        ramp_rgb.append((rr, rg, rb))
+        ramp_sgr.append(fg_hex(f"#{rr:02X}{rg:02X}{rb:02X}"))
+
+    # Horizontal edge attenuation per column (wider 6-col vignette when extended_edge_fade is ON).
+    if use_extended:
+        ext_h_depth = min(6, max(2, w // 4))
+        ext_v_depth = min(4, max(2, h // 4))
+
+        def _smooth_edge(d: int, depth: int) -> float:
+            if d > depth:
+                return 1.0
+            # Map 1..depth onto a smooth ease-in curve (0.10 .. ~0.92)
+            t = max(0.0, min(1.0, (d - 0.65) / float(depth)))
+            return 0.08 + 0.92 * (0.5 - 0.5 * math.cos(math.pi * t))
+
+        h_atten = [_smooth_edge(edge, ext_h_depth) for edge in h_edge]
+    else:
+        ext_v_depth = 2
+        h_atten = [0.24 if edge <= 1 else (0.64 if edge == 2 else 1.0) for edge in h_edge]
+
+    # Bottom reflective surface geometry (mirrors rows directly above `reflect_start`).
+    if use_reflective:
+        if h < 6:
+            reflect_rows = 0
+        elif use_extended and h >= 10:
+            reflect_rows = 4
+        elif h >= 8:
+            reflect_rows = 3
+        else:
+            reflect_rows = 2
+    else:
+        reflect_rows = 0
+    reflect_start = h - reflect_rows
+    if reflect_rows == 4:
+        refl_atten = (0.62, 0.40, 0.22, 0.08)
+    elif reflect_rows == 3:
+        refl_atten = (0.60, 0.32, 0.12)
+    elif reflect_rows == 2:
+        refl_atten = (0.52, 0.18)
+    else:
+        refl_atten = ()
+
+    acrylic_interior = _detect_bento_interior_mask(grid, w, h) if use_acrylic else None
+    acrylic_trans = max(0.0, min(1.0, (100 - eff_opacity) / 100.0)) if use_acrylic else 0.0
+    acrylic_base_fac = max(0.14, min(0.55, acrylic_trans * 0.72)) if use_acrylic else 0.0
+    acrylic_base_rgb = (
+        max(0, min(255, int(round(rgb_far[0] * acrylic_base_fac)))),
+        max(0, min(255, int(round(rgb_far[1] * acrylic_base_fac)))),
+        max(0, min(255, int(round(rgb_far[2] * acrylic_base_fac)))),
+    )
+    acrylic_base_sgr = fg_hex(f"#{acrylic_base_rgb[0]:02X}{acrylic_base_rgb[1]:02X}{acrylic_base_rgb[2]:02X}")
+    acrylic_edge_rgb = (
+        max(0, min(255, int(round(acrylic_base_rgb[0] * 0.55)))),
+        max(0, min(255, int(round(acrylic_base_rgb[1] * 0.55)))),
+        max(0, min(255, int(round(acrylic_base_rgb[2] * 0.55)))),
+    )
+    acrylic_edge_sgr = fg_hex(f"#{acrylic_edge_rgb[0]:02X}{acrylic_edge_rgb[1]:02X}{acrylic_edge_rgb[2]:02X}")
+    acrylic_anim_gain = min(0.75, acrylic_trans * 1.15)
+
+    out_lines = []
     for y in range(h):
-        d_top_bot = min(y + 1, h - y)
+        in_reflection = reflect_rows > 0 and y >= reflect_start
+        if in_reflection:
+            depth = y - reflect_start
+            y_src = reflect_start - 1 - depth
+            v_atten = refl_atten[depth]
+            src_glyph_row = glyph_rows[y_src]
+            src_blocked_row = blocked[y_src]
+        else:
+            y_src = y
+            if use_extended:
+                d_v = (y + 1) if reflect_rows > 0 else min(y + 1, h - y)
+                if d_v > ext_v_depth:
+                    v_atten = 1.0
+                else:
+                    t_v = max(0.0, min(1.0, (d_v - 0.65) / float(ext_v_depth)))
+                    v_atten = 0.08 + 0.92 * (0.5 - 0.5 * math.cos(math.pi * t_v))
+            else:
+                d_v = (y + 1) if reflect_rows > 0 else min(y + 1, h - y)
+                v_atten = 0.24 if d_v <= 1 else (0.64 if d_v == 2 else 1.0)
+            src_glyph_row = glyph_rows[y]
+            src_blocked_row = blocked[y]
+
         grid_row = grid[y]
         blocked_row = blocked[y]
         near_row = near_solid[y]
         far_row = far_solid[y]
-        glyph_row = glyph_rows[y]
-        parts: list[str] = []
+        acrylic_row = acrylic_interior[y] if acrylic_interior is not None else None
+        parts = []
         cur_sgr = ""
 
         for x in range(w):
@@ -1750,6 +2237,29 @@ def apply_canvas_circle_pattern(
             if cw == 0:
                 continue
             if blocked_row[x]:
+                if acrylic_row is not None and acrylic_row[x]:
+                    a_glyph = glyph_rows[y][x]
+                    if a_glyph != " ":
+                        touches_fg = (
+                            (x > 0 and (grid_row[x - 1][2] == 0 or grid_row[x - 1][0] != " "))
+                            or (x + 1 < w and (grid_row[x + 1][2] == 0 or grid_row[x + 1][0] != " "))
+                        )
+                        feather = 0.45 if touches_fg else 1.0
+                        a_sgr = acrylic_edge_sgr if touches_fg else acrylic_base_sgr
+                        if use_wave:
+                            anim_hit = _WAVE_ANIMATOR.cell_color_override(bg_style, x + sx, y + sy, red_mix)
+                            if anim_hit is not None:
+                                inten, target_wave_rgb = anim_hit
+                                a_base = acrylic_edge_rgb if touches_fg else acrylic_base_rgb
+                                r_c, g_c, b_c = _lerp_rgb(a_base, target_wave_rgb, inten * acrylic_anim_gain * feather)
+                                a_sgr = fg_hex(f"#{r_c:02X}{g_c:02X}{b_c:02X}")
+                        if a_sgr != cur_sgr:
+                            if cur_sgr:
+                                parts.append(ANSI_RESET)
+                            parts.append(a_sgr)
+                            cur_sgr = a_sgr
+                        parts.append(a_glyph)
+                        continue
                 if sgr != cur_sgr:
                     if cur_sgr:
                         parts.append(ANSI_RESET)
@@ -1759,14 +2269,8 @@ def apply_canvas_circle_pattern(
                 parts.append(ch)
                 continue
 
-            dist = d_top_bot if d_top_bot < h_edge[x] else h_edge[x]
-            if dist > 1:
-                if near_row[x]:
-                    dist = 1
-                elif dist > 2 and far_row[x]:
-                    dist = 2
-
-            glyph = glyph_row[x]
+            raw_glyph = src_glyph_row[x]
+            glyph = flip_braille_vertical(raw_glyph) if in_reflection else raw_glyph
             if glyph == " ":
                 if cur_sgr:
                     parts.append(ANSI_RESET)
@@ -1774,15 +2278,26 @@ def apply_canvas_circle_pattern(
                 parts.append(" ")
                 continue
 
-            target_sgr = sgr_by_dist[dist if dist < 3 else 3]
-            if use_wave:
-                anim_hit = _WAVE_ANIMATOR.cell_color_override(bg_style, x + sx, y + sy, red_mix)
+            halo_atten = 0.24 if near_row[x] else (0.64 if far_row[x] else 1.0)
+            if in_reflection:
+                eff_atten = v_atten * h_atten[x] * halo_atten
+            else:
+                edge_atten = v_atten * h_atten[x] if use_extended else (v_atten if v_atten < h_atten[x] else h_atten[x])
+                eff_atten = edge_atten if edge_atten < halo_atten else halo_atten
+
+            ramp_idx = int(eff_atten * 6.0 + 0.25)
+            if ramp_idx < 0:
+                ramp_idx = 0
+            elif ramp_idx > 6:
+                ramp_idx = 6
+
+            target_sgr = ramp_sgr[ramp_idx]
+            if use_wave and (not in_reflection or not src_blocked_row[x]):
+                anim_hit = _WAVE_ANIMATOR.cell_color_override(bg_style, x + sx, y_src + sy, red_mix)
                 if anim_hit is not None:
                     inten, target_wave_rgb = anim_hit
-                    base_rgb = rgb_by_dist[dist if dist < 3 else 3]
-                    # Respect 4-edge & Bento 1-cell halo so animations duck gently into near-black next to borders!
-                    halo_atten = 0.24 if dist <= 1 else (0.64 if dist == 2 else 1.0)
-                    r_c, g_c, b_c = _lerp_rgb(base_rgb, target_wave_rgb, inten * halo_atten)
+                    base_rgb = ramp_rgb[ramp_idx]
+                    r_c, g_c, b_c = _lerp_rgb(base_rgb, target_wave_rgb, inten * eff_atten)
                     target_sgr = fg_hex(f"#{r_c:02X}{g_c:02X}{b_c:02X}")
 
             if target_sgr != cur_sgr:
