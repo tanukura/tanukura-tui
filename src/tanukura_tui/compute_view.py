@@ -1699,6 +1699,7 @@ def _system_storage_rows(view: ComputeView, width: int) -> list[str]:
         or sample.sandbox_active > 0
         or sample.repo_map_rust
         or sample.repo_map_cached > 0
+        or sample.oauth_connected > 0
     )
     if not disks and not has_ram and not has_cpu and not has_sbx_map:
         return []
@@ -1765,6 +1766,8 @@ def _system_storage_rows(view: ComputeView, width: int) -> list[str]:
         if sample.repo_map_rust or sample.repo_map_cached > 0:
             eng = "rust" if sample.repo_map_rust else "ast"
             parts.append(f"{ok}● map:{eng} ({sample.repo_map_cached} cached){ANSI_RESET}")
+        if sample.oauth_connected > 0:
+            parts.append(f"{ok}● oauth:{sample.oauth_connected}{ANSI_RESET}")
         rows.append(_pad(f"{lbl} {' · '.join(parts)}", width))
     return rows
 

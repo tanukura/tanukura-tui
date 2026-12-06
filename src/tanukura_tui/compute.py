@@ -253,6 +253,7 @@ class ComputeSample:
     sandbox_ready: bool = False
     repo_map_cached: int = 0
     repo_map_rust: bool = False
+    oauth_connected: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "devices", tuple(self.devices))
