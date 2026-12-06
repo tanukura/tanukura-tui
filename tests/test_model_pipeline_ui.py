@@ -159,3 +159,22 @@ def test_rom_genie_blocks_download_confirm_when_disk_space_insufficient() -> Non
     rg.resolve_selected_models()
     assert rg.pending_download_plan is None
     assert "INSUFFICIENT DISK SPACE" in rg.status_message
+
+
+def test_system_storage_bento_shows_sandbox_and_repo_map_health() -> None:
+    reset_tensor_dashboard_layout()
+    sample = ComputeSample(
+        disks=(DiskVolume(mount="F:", label="vault", path=r"F:\MODELS", used_gb=1300.0, free_gb=500.0, total_gb=1800.0, model_vault=True),),
+        ram_used_gb=24.0,
+        ram_total_gb=64.0,
+        sandbox_active=1,
+        sandbox_ready=True,
+        repo_map_cached=21,
+        repo_map_rust=True,
+    )
+    panel = ComputePanel()
+    panel.push(sample)
+    rendered = _plain(panel.render(120, 90))
+    assert "sandbox/map" in rendered
+    assert "/sandbox 1 active" in rendered
+    assert "map:rust (21 cached)" in rendered

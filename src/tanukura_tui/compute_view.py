@@ -1694,7 +1694,13 @@ def _system_storage_rows(view: ComputeView, width: int) -> list[str]:
     has_ram = sample.ram_total_gb > 0.0
     has_cpu = sample.cpu_pct > 0.0
     disks = sample.disks
-    if not disks and not has_ram and not has_cpu:
+    has_sbx_map = (
+        sample.sandbox_ready
+        or sample.sandbox_active > 0
+        or sample.repo_map_rust
+        or sample.repo_map_cached > 0
+    )
+    if not disks and not has_ram and not has_cpu and not has_sbx_map:
         return []
 
     label_w, bar_w, value_w = _metric_columns(width)
@@ -1748,6 +1754,18 @@ def _system_storage_rows(view: ComputeView, width: int) -> list[str]:
             )
             path_part = f" · {muted}{vol.path}{ANSI_RESET}" if vol.path else ""
             rows.append(_pad(f"{' ' * (label_w + 1)}{ready_txt} · {cream}{cap_note}{ANSI_RESET}{path_part}", width))
+
+    if has_sbx_map:
+        lbl = _padded_label("sandbox/map", label_w)
+        parts: list[str] = []
+        if sample.sandbox_active > 0:
+            parts.append(f"{warn}● /sandbox {sample.sandbox_active} active{ANSI_RESET}")
+        elif sample.sandbox_ready:
+            parts.append(f"{ok}● /sandbox ready (0){ANSI_RESET}")
+        if sample.repo_map_rust or sample.repo_map_cached > 0:
+            eng = "rust" if sample.repo_map_rust else "ast"
+            parts.append(f"{ok}● map:{eng} ({sample.repo_map_cached} cached){ANSI_RESET}")
+        rows.append(_pad(f"{lbl} {' · '.join(parts)}", width))
     return rows
 
 

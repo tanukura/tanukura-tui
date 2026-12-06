@@ -249,6 +249,10 @@ class ComputeSample:
     ram_used_gb: float = 0.0
     ram_total_gb: float = 0.0
     cpu_pct: float = 0.0
+    sandbox_active: int = 0
+    sandbox_ready: bool = False
+    repo_map_cached: int = 0
+    repo_map_rust: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "devices", tuple(self.devices))
