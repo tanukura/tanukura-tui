@@ -91,6 +91,7 @@ __all__ = [
     "DEVICE_LED_HEX",
     "DEVICE_LED_STATES",
     "ENGINES",
+    "PROTECTED_CARTRIDGE_IDS",
     "SCHEMA_VERSION",
     "SHELL_COLORS",
     "SHELL_COLOR_ORDER",
@@ -113,7 +114,24 @@ __all__ = [
     "cartridge_from_toml",
     "cartridge_slug",
     "cartridge_to_toml",
+    "is_protected_cartridge",
 ]
+
+
+PROTECTED_CARTRIDGE_IDS: frozenset[str] = frozenset({"samurai-katana", "easel-comfyui", "comfyui"})
+
+
+def is_protected_cartridge(cart_id: str, spec: CartridgeSpec | None = None) -> bool:
+    """Return True if a built-in cartridge (`SAMURAI-KATANA`, `EASEL-COMFYUI` / ComfyUI) cannot be deleted."""
+    cid = (cart_id or "").strip().lower()
+    if cid in PROTECTED_CARTRIDGE_IDS:
+        return True
+    if spec is not None:
+        if spec.cart_id.strip().lower() in PROTECTED_CARTRIDGE_IDS:
+            return True
+        if (spec.name or "").strip().upper() in {"SAMURAI-KATANA", "EASEL-COMFYUI", "COMFYUI"}:
+            return True
+    return False
 
 
 def cartridge_slug(name: str) -> str:
@@ -996,9 +1014,9 @@ class CartridgeLibrary:
         return target
 
     def delete(self, cart_id: str) -> bool:
-        """Remove a custom cartridge from memory and `<directory>/<cart_id>.cart.toml` (never deletes `samurai-katana`)."""
+        """Remove a custom cartridge from memory and `<directory>/<cart_id>.cart.toml` (protected built-ins cannot be deleted)."""
         cid = (cart_id or "").strip().lower()
-        if not cid or cid == "samurai-katana":
+        if not cid or is_protected_cartridge(cid, self._items.get(cid)):
             return False
         removed = self._items.pop(cid, None)
         if self._dir is not None:

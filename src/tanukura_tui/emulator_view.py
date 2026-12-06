@@ -32,6 +32,7 @@ from tanukura_tui.cartridge import (
     builtin_forma_forge,
     builtin_samurai_katana,
     cartridge_slug,
+    is_protected_cartridge,
 )
 from tanukura_tui.compute_view import (
     BENTO_MAX_OUTER_WIDTH,
@@ -210,9 +211,10 @@ class EmulatorPanel:
             self.confirm_delete_id = ""
             self.status_message = "Select a saved custom cartridge to delete"
             return False
-        if cid == "samurai-katana":
+        if is_protected_cartridge(cid, self.library.get(cid)):
             self.confirm_delete_id = ""
-            self.status_message = "Cannot delete built-in SAMURAI-KATANA"
+            label = (self.name or cid).strip().upper()
+            self.status_message = f"Cannot delete built-in {label}"
             return False
         self.confirm_delete_id = cid
         self.status_message = f"⚠ CONFIRM DELETE {self.name} ({cid}.cart.toml)? Press Y / Enter to delete · N / Esc to cancel"
@@ -231,11 +233,12 @@ class EmulatorPanel:
             self.status_message = f"Cancelled delete of {self.name}"
 
     def delete_selected_cartridge(self) -> bool:
-        """Delete the currently loaded custom cartridge (built-in `SAMURAI-KATANA` is protected)."""
+        """Delete the currently loaded custom cartridge (protected built-ins like `SAMURAI-KATANA` & `EASEL-COMFYUI` are locked)."""
         cid = self.selected_cart_id
         self.confirm_delete_id = ""
-        if not cid or cid == "samurai-katana":
-            self.status_message = "Cannot delete built-in SAMURAI-KATANA"
+        if not cid or is_protected_cartridge(cid, self.library.get(cid)):
+            label = (self.name or cid or "SAMURAI-KATANA").strip().upper()
+            self.status_message = f"Cannot delete built-in {label}"
             return False
         name = self.name
         if self.library.delete(cid):
@@ -433,7 +436,7 @@ class EmulatorPanel:
         blast_hint = f"update {cartridge_slug(self.name)}.cart.toml" if is_existing else "save new .cart.toml"
         fields.append(_Field("blast", blast_label, "action", blast_hint))
         fields.append(_Field("new_cart", "+ NEW CARTRIDGE", "action", "start a blank draft"))
-        if is_existing and self.selected_cart_id != "samurai-katana":
+        if is_existing and not is_protected_cartridge(self.selected_cart_id, self.library.get(self.selected_cart_id)):
             if self.confirm_delete_id == self.selected_cart_id:
                 fields.append(
                     _Field(

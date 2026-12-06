@@ -746,3 +746,33 @@ def test_emulator_delete_custom_cart_requires_confirmation_and_supports_cancel(t
     assert emu.handle_key("delete") == "noop"
     assert emu.confirm_delete_id == ""
     assert lib.get("samurai-katana") is not None
+
+
+def test_comfyui_cartridge_cannot_be_deleted(tmp_path) -> None:
+    """Built-in EASEL-COMFYUI (ComfyUI) cartridge is protected against library and Emulator UI deletion."""
+    from tanukura_tui.cartridge import builtin_easel_comfyui, is_protected_cartridge
+
+    lib = CartridgeLibrary(tmp_path)
+    comfy = builtin_easel_comfyui()
+    comfy_file = lib.save(comfy)
+    assert comfy_file is not None and comfy_file.is_file()
+    assert is_protected_cartridge("easel-comfyui", comfy) is True
+    assert is_protected_cartridge("comfyui") is True
+
+    # Direct library deletion is blocked and file remains intact on disk
+    assert lib.delete("easel-comfyui") is False
+    assert lib.delete("EASEL-COMFYUI") is False
+    assert lib.get("easel-comfyui") is not None
+    assert comfy_file.is_file()
+
+    # Emulator UI hides the delete action and rejects delete hotkey / direct calls
+    emu = EmulatorPanel(lib)
+    emu.load_spec(comfy)
+    assert emu.selected_cart_id == "easel-comfyui"
+    assert "delete_cart" not in [f.key for f in emu._fields()]
+    assert emu.request_delete_selected_cartridge() is False
+    assert emu.delete_selected_cartridge() is False
+    assert emu.handle_key("delete") == "noop"
+    assert "Cannot delete built-in" in emu.status_message
+    assert lib.get("easel-comfyui") is not None
+    assert comfy_file.is_file()
