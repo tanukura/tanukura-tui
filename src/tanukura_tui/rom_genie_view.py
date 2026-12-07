@@ -1557,16 +1557,17 @@ class RomGeniePanel:
                 if 0 <= self.catalog_index < len(f_items):
                     preview_cheat = f_items[self.catalog_index]
             if preview_cheat is not None:
-                art_cols = min(44, max(20, (preview_w - 8) // 2))
+                art_cols = min(88, max(36, preview_w - 6))
+                art_rows = 27
                 try:
-                    prev = self._preview_provider(cart, preview_cheat, art_cols, 9)
+                    prev = self._preview_provider(cart, preview_cheat, art_cols, art_rows)
                 except Exception:  # noqa: BLE001
                     prev = None
                 if prev is not None and prev.lines:
                     preview_box = render_template_preview_bento(preview_cheat, prev, preview_w)
 
         preview_block_h = (len(preview_box) + gap) if preview_box else 0
-        rem_h = max(8, h - top_push - top_h - gap - preview_block_h - 2)
+        rem_h = max(14, h - top_push - top_h - gap - preview_block_h - 2) if preview_box else max(8, h - top_push - top_h - gap - 2)
         cat_box = self._catalog_bento(cat_w, cart, max_body_rows=min(_CATALOG_MAX_BODY_ROWS, rem_h))
 
         total_rows = max(h, top_push + top_h + gap + preview_block_h + len(cat_box))

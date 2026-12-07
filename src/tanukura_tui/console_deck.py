@@ -1283,68 +1283,44 @@ def render_template_preview_bento(
     preview: BraillePreview,
     box_w: int,
 ) -> list[str]:
-    """Render a compact `画 TEMPLATE PREVIEW` Bento displaying 3-point triangulated Braille art."""
+    """Render a large `画 TEMPLATE PREVIEW` Bento with centered 3-point triangulated Braille art and info below."""
     inner_w = max(20, int(box_w) - 4)
     theme = get_active_theme()
     cream = fg_hex(theme.cream)
-    red = fg_hex(theme.primary)
     blue = fg_hex(_CHEAT_BLUE_HEX)
     muted = default_role_sgr("muted")
 
-    t0, t1, t2 = preview.triad_rgb
-    h0, h1, h2 = preview.triad_hex
-    swatches = (
-        f"\x1b[38;2;{t0[0]};{t0[1]};{t0[2]}m■ {h0}{ANSI_RESET}  "
-        f"\x1b[38;2;{t1[0]};{t1[1]};{t1[2]}m■ {h1}{ANSI_RESET}  "
-        f"\x1b[38;2;{t2[0]};{t2[1]};{t2[2]}m■ {h2}{ANSI_RESET}"
-    )
-    pr, pg, pb = preview.prominent_rgb
-    dom_swatch = f"\x1b[38;2;{pr};{pg};{pb}m■ {preview.prominent_hex}{ANSI_RESET}"
-
     art_w = preview.cols
-    side_info = inner_w >= art_w + 26
-    body: list[str] = []
+    left_pad = " " * max(0, (inner_w - art_w) // 2)
+    body: list[str] = [_pad(f"{left_pad}{a_ln}", inner_w) for a_ln in preview.lines]
 
-    if side_info:
-        gap = 3
-        info_w = max(20, inner_w - art_w - gap)
-        sz = f" · ~{cheat.size_gb:.1f} GB" if cheat.size_gb > 0 else ""
-        info_rows: list[str] = [
-            f"{ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  {ANSI_BOLD}{cream}{cheat.name}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}",
+    body.append(_pad(f"{muted}{'─' * inner_w}{ANSI_RESET}", inner_w))
+
+    sz = f" · ~{cheat.size_gb:.1f} GB" if cheat.size_gb > 0 else ""
+    body.append(
+        _pad(
+            f"{ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
+            f"{ANSI_BOLD}{cream}{cheat.name}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
             f"{muted}[{cheat.group}]{sz} · {cheat.placement.label}{ANSI_RESET}",
-            "",
-            f"{ANSI_BOLD}{red}3-PT TRIAD{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  {swatches}",
-            f"{muted}PROMINENT   {dom_swatch}{muted} · {preview.cols * 2}×{preview.rows * 4} braille{ANSI_RESET}",
-            "",
-        ]
-        if cheat.primary_model_alias:
-            extra = f" (+{len(cheat.models) - 1})" if len(cheat.models) > 1 else ""
-            info_rows.append(f"{muted}MODEL       {cream}{cheat.primary_model_alias}{extra}{ANSI_RESET}")
-        if cheat.description:
-            # Wrap description across up to 2 clean lines inside `info_w`
-            desc = cheat.description.strip()
-            cap = max(16, info_w)
-            if len(desc) <= cap:
-                info_rows.append(f"{muted}{desc}{ANSI_RESET}")
-            else:
-                split = desc.rfind(" ", 0, cap)
-                if split < cap // 2:
-                    split = cap
-                info_rows.append(f"{muted}{desc[:split].strip()}{ANSI_RESET}")
-                rest = desc[split:].strip()
-                if rest:
-                    info_rows.append(f"{muted}{rest[:cap]}{ANSI_RESET}")
-
-        total_rows = max(len(preview.lines), len(info_rows))
-        for i in range(total_rows):
-            a_ln = preview.lines[i] if i < len(preview.lines) else (" " * art_w)
-            i_ln = info_rows[i] if i < len(info_rows) else ""
-            body.append(_pad(f"{_pad(a_ln, art_w)}{' ' * gap}{_pad(i_ln, info_w)}", inner_w))
-    else:
-        left_pad = " " * max(0, (inner_w - art_w) // 2)
-        for a_ln in preview.lines:
-            body.append(_pad(f"{left_pad}{a_ln}", inner_w))
-        body.append(_pad(f"{swatches}  {muted}· {cheat.code} {cheat.name}{ANSI_RESET}", inner_w))
+            inner_w,
+        )
+    )
+    if cheat.primary_model_alias:
+        extra = f" (+{len(cheat.models) - 1})" if len(cheat.models) > 1 else ""
+        body.append(_pad(f"{muted}MODEL  {cream}{cheat.primary_model_alias}{extra}{ANSI_RESET}", inner_w))
+    if cheat.description:
+        desc = cheat.description.strip()
+        cap = max(20, inner_w)
+        if len(desc) <= cap:
+            body.append(_pad(f"{muted}{desc}{ANSI_RESET}", inner_w))
+        else:
+            split = desc.rfind(" ", 0, cap)
+            if split < cap // 2:
+                split = cap
+            body.append(_pad(f"{muted}{desc[:split].strip()}{ANSI_RESET}", inner_w))
+            rest = desc[split:].strip()
+            if rest:
+                body.append(_pad(f"{muted}{rest[:cap]}{ANSI_RESET}", inner_w))
 
     return _bento_box("画", f"TEMPLATE PREVIEW · {cheat.code}", body, box_w, active=False)
 
@@ -1432,17 +1408,18 @@ class TtsPanel:
             else:
                 preview_cheat = spec.active_cheat
             if preview_cheat is not None:
-                art_cols = min(40, max(20, (cheat_w - 8) // 2))
+                art_cols = min(84, max(32, cheat_w - 6))
+                art_rows = 26
                 try:
-                    prev = self._preview_provider(spec, preview_cheat, art_cols, 9)
+                    prev = self._preview_provider(spec, preview_cheat, art_cols, art_rows)
                 except Exception:  # noqa: BLE001
                     prev = None
                 if prev is not None and prev.lines:
                     preview_box = render_template_preview_bento(preview_cheat, prev, cheat_w)
 
         preview_reserve = (len(preview_box) + gap) if preview_box else 0
-        remaining_h = max(8, h - top_push - top_block_h - gap - preview_reserve - 2)
-        cheat_box = render_cheat_browser(self.deck, cheat_w, max_body_rows=min(18, remaining_h))
+        remaining_h = max(10, h - top_push - top_block_h - gap - 2) if preview_box else max(8, h - top_push - top_block_h - gap - 2)
+        cheat_box = render_cheat_browser(self.deck, cheat_w, max_body_rows=min(12 if preview_box else 18, remaining_h))
 
         total_rows = max(h, top_push + top_block_h + gap + len(cheat_box) + preview_reserve)
         spacer = " " * w

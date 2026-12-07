@@ -1248,27 +1248,38 @@ def test_braille_triangulated_preview_renders_under_rom_genie_in_tts_and_rom_gen
     comfy = builtin_easel_comfyui()
     lib.save(comfy)
 
+    captured_dims: list[tuple[int, int]] = []
+
     def _provider(spec, cheat, cols, rows):
+        captured_dims.append((cols, rows))
         return render_triangulated_braille(bytes(buf), w_px, h_px, cols=cols, rows=rows)
 
-    # 1. TTS tab renders `TEMPLATE PREVIEW` directly beneath `ROM GENIE · CHEAT CODES`
+    # 1. TTS tab renders large `TEMPLATE PREVIEW` directly beneath `ROM GENIE · CHEAT CODES` with info below art
     deck = ConsoleDeckState(library=lib)
     deck.insert(comfy)
     tts = TtsPanel(deck, preview_provider=_provider)
-    tts_lines = [_strip(ln) for ln in tts.render(140, 62)]
+    tts_lines = [_strip(ln) for ln in tts.render(140, 80)]
     rg_row = next(i for i, ln in enumerate(tts_lines) if "ROM GENIE · CHEAT CODES" in ln)
     prev_row = next(i for i, ln in enumerate(tts_lines) if "TEMPLATE PREVIEW" in ln)
     assert prev_row > rg_row
-    assert any("3-PT TRIAD" in ln for ln in tts_lines[prev_row:])
-    assert any(0x2800 <= ord(ch) <= 0x28FF for ln in tts_lines[prev_row:] for ch in ln)
+    tts_cols, tts_rows = captured_dims[-1]
+    assert tts_cols >= 70 and tts_rows >= 24
+    tts_prev_slice = tts_lines[prev_row:]
+    assert not any("3-PT TRIAD" in ln or "PROMINENT" in ln for ln in tts_prev_slice)
+    assert any("MODEL" in ln for ln in tts_prev_slice)
+    assert any(0x2800 <= ord(ch) <= 0x28FF for ln in tts_prev_slice for ch in ln)
 
-    # 2. ROM GENIE tab renders `TEMPLATE PREVIEW` directly beneath `CHEAT WORKSHOP` (and above `CHEAT CODE CATALOG`)
+    # 2. ROM GENIE tab renders large `TEMPLATE PREVIEW` directly beneath `CHEAT WORKSHOP` (and above `CHEAT CODE CATALOG`)
     rg = RomGeniePanel(library=lib, preview_provider=_provider)
     rg.selected_cart_id = comfy.cart_id
-    rg_lines = [_strip(ln) for ln in rg.render(150, 72)]
+    rg_lines = [_strip(ln) for ln in rg.render(150, 92)]
     ws_row = next(i for i, ln in enumerate(rg_lines) if "CHEAT WORKSHOP" in ln)
     rg_prev_row = next(i for i, ln in enumerate(rg_lines) if "TEMPLATE PREVIEW" in ln)
     cat_row = next(i for i, ln in enumerate(rg_lines) if "CHEAT CODE CATALOG" in ln)
     assert ws_row < rg_prev_row < cat_row
-    assert any("3-PT TRIAD" in ln for ln in rg_lines[rg_prev_row:cat_row])
-    assert any(0x2800 <= ord(ch) <= 0x28FF for ln in rg_lines[rg_prev_row:cat_row] for ch in ln)
+    rg_cols, rg_rows = captured_dims[-1]
+    assert rg_cols >= 76 and rg_rows >= 26
+    rg_prev_slice = rg_lines[rg_prev_row:cat_row]
+    assert not any("3-PT TRIAD" in ln or "PROMINENT" in ln for ln in rg_prev_slice)
+    assert any("MODEL" in ln for ln in rg_prev_slice)
+    assert any(0x2800 <= ord(ch) <= 0x28FF for ln in rg_prev_slice for ch in ln)
