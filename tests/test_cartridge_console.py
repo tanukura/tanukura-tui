@@ -94,7 +94,7 @@ def test_tensor_tab_shows_compact_active_cart_callout_and_moves_bentos_up() -> N
     legend_top = next(i for i, row in enumerate(plain) if "╭─ 凡 LEGEND" in row)
 
     assert callout_top == 1
-    assert bento_top == legend_top == 1 + ACTIVE_CALLOUT_OFFSET_ROWS == 5
+    assert bento_top == legend_top == 1 + ACTIVE_CALLOUT_OFFSET_ROWS == 6
 
     joined = "\n".join(plain)
     assert "EASEL-COMFYUI" in joined
@@ -1057,3 +1057,18 @@ def test_builtin_dsf_v41_gb10_cartridge_roundtrip_and_tp2_config(tmp_path) -> No
     lib.save(spec)
     reloaded = CartridgeLibrary(tmp_path).get(spec.cart_id)
     assert reloaded is not None and reloaded.name == "DSF-V4.1-1017 x2 (GB10)"
+
+    # 2-line Active Cartridge callout Bento renders cartridge + API on line 1 and scrolls long line 2 cleanly
+    from tanukura_tui.console_deck import render_active_cart_callout
+    from tanukura_tui.ui import visual_cell_width
+
+    deck = ConsoleDeckState(library=lib)
+    deck.insert(spec)
+    deck.host_warnings = ("⚠ MISSING on spark-a (hot-stuff) (0/1) · DeepSeek-V4.1-Flash-1017",)
+    box0 = render_active_cart_callout(deck, 68, now_ts=0.0)
+    box1 = render_active_cart_callout(deck, 68, now_ts=4.5)
+    assert len(box0) == 4  # top border + 2 body lines + bottom border
+    assert all(visual_cell_width(ln) == 68 for ln in box0)
+    assert all(visual_cell_width(ln) == 68 for ln in box1)
+    assert "DSF-V4.1-1017 x2 (GB10)" in _strip(box0[1])
+    assert _strip(box0[2]) != _strip(box1[2])  # long 2nd line marquee-scrolled over time!

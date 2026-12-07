@@ -918,8 +918,8 @@ def builtin_dsf_v41_gb10_cheat_codes() -> tuple[CheatCode, ...]:
     plc = placement_preset("sparks-tp")
     model_dep = (
         CheatModelDep(
-            "DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw",
-            "hf_hub",
+            "DeepSeek-V4.1-Flash-1017",
+            "tensorfold",
             size_gb=197.0,
         ),
     )

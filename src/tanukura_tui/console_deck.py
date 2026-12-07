@@ -46,7 +46,7 @@ from tanukura_tui.ui import (
 
 CONSOLE_DECK_OFFSET_ROWS = 28  # Expanded to include permanent ROM Genie hardware unit
 CONSOLE_BOX_OUTER_HEIGHT = 26  # 1 top border + 24 inner rows + 1 bottom border
-ACTIVE_CALLOUT_OFFSET_ROWS = 4  # 3-row compact callout Bento + 1 gap row on TENSOR tab
+ACTIVE_CALLOUT_OFFSET_ROWS = 5  # 4-row 2-line callout Bento + 1 gap row on TENSOR tab
 SLIDE_DURATION_S = 0.75
 
 # ROM Genie signature palette (modeled after the classic Galoob Game Genie aesthetic)
@@ -1151,8 +1151,52 @@ def render_cheat_browser(state: ConsoleDeckState, box_w: int, *, max_body_rows: 
     return _bento_box("秘", title, body, box_w, active=cheats_active)
 
 
-def render_active_cart_callout(state: ConsoleDeckState | None, box_w: int) -> list[str]:
-    """Compact 3-row callout Bento shown at the very top of the `TENSOR` tab."""
+def _callout_marquee(text: str, width: int, now_ts: float | None) -> tuple[str, bool]:
+    """Return ``(fitted_plain_text, did_scroll)``; smoothly scrolls ``text`` when wider than ``width``."""
+    w = max(1, int(width))
+    if visual_cell_width(text) <= w:
+        return text, False
+    # Break into individual characters with cell widths so wide CJK/emoji cells never split.
+    chars = list(text)
+    widths = [max(1, visual_cell_width(ch)) for ch in chars]
+    total_cells = sum(widths)
+    overflow = max(1, total_cells - w)
+    lead_pause = 1.4
+    tail_pause = 1.2
+    speed_cps = 10.0
+    scroll_dur = overflow / speed_cps
+    cycle = lead_pause + scroll_dur + tail_pause
+    t = (float(now_ts) if now_ts is not None else time.monotonic()) % cycle
+    if t <= lead_pause:
+        offset_cells = 0
+    elif t >= lead_pause + scroll_dur:
+        offset_cells = overflow
+    else:
+        offset_cells = int(round((t - lead_pause) * speed_cps))
+    # Advance past ``offset_cells`` cells, then take up to ``w`` cells.
+    skipped = 0
+    start_idx = 0
+    while start_idx < len(chars) and skipped < offset_cells:
+        skipped += widths[start_idx]
+        start_idx += 1
+    out: list[str] = []
+    used = 0
+    for idx in range(start_idx, len(chars)):
+        cw = widths[idx]
+        if used + cw > w:
+            break
+        out.append(chars[idx])
+        used += cw
+    return "".join(out), True
+
+
+def render_active_cart_callout(
+    state: ConsoleDeckState | None,
+    box_w: int,
+    *,
+    now_ts: float | None = None,
+) -> list[str]:
+    """2-line callout Bento shown at the very top of the `TENSOR` tab; line 2 scrolls when overflowing."""
     inner_w = max(12, int(box_w) - 4)
     theme = get_active_theme()
     cream = fg_hex(theme.cream)
@@ -1161,11 +1205,12 @@ def render_active_cart_callout(state: ConsoleDeckState | None, box_w: int) -> li
     muted = default_role_sgr("muted")
 
     if state is None or state.inserted is None:
-        row = _pad(
+        row1 = _pad(
             f"{muted}○ NO CARTRIDGE SEATED  ·  press {cream}alt+t{muted} then {cream}Tab{muted} to open {cream}TTS{muted} and load a cartridge{ANSI_RESET}",
             inner_w,
         )
-        return _bento_box("機", "ACTIVE CARTRIDGE", [row], box_w, active=False)
+        row2 = _pad(f"{muted}ROM GENIE  ·  insert a cartridge to inspect cheat codes, placement & host audit{ANSI_RESET}", inner_w)
+        return _bento_box("機", "ACTIVE CARTRIDGE · ROM GENIE", [row1, row2], box_w, active=False)
 
     spec = state.inserted
     s_sgr = fg_hex(spec.shell_hex)
@@ -1174,30 +1219,61 @@ def render_active_cart_callout(state: ConsoleDeckState | None, box_w: int) -> li
     led_lbl = _LED_LABELS.get(state.led_state, "OFF")
     led_glyph = "◉" if state.led_state != "off" else "○"
 
-    cheat = spec.active_cheat
-    if cheat is not None:
-        cheat_part = (
-            f"{ANSI_BOLD}{red}ROM GENIE{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
-            f"{ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
-            f"{cream}{cheat.name}{ANSI_RESET} "
-            f"{muted}[{cheat.placement.label}]{ANSI_RESET}"
-        )
-        if state.host_warnings:
-            warn_sgr = default_role_sgr("warn")
-            cheat_part += f"  {warn_sgr}{state.host_warnings[0]}{ANSI_RESET}"
-        elif cheat.agent_interface.is_configured:
-            cheat_part += f" {muted}· {cheat.agent_interface.summary_tag()}{ANSI_RESET}"
-    else:
-        cheat_part = f"{muted}ROM GENIE (no cheat code){ANSI_RESET}"
-
-    row = _pad(
+    # Line 1: Cartridge title, topology tag, live LED, and primary API endpoint.
+    api_ep = ""
+    if spec.workflow == "3-tier-hybrid" and spec.router.bridge_endpoint:
+        api_ep = spec.router.bridge_endpoint
+    elif spec.roles and spec.roles[0].endpoint:
+        api_ep = spec.roles[0].endpoint
+    api_part = f"  {muted}· API {api_ep}{ANSI_RESET}" if api_ep else ""
+    row1 = _pad(
         f"{s_sgr}■{ANSI_RESET} {ANSI_BOLD}{cream}{spec.name}{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
         f"{muted}[{tag}]{ANSI_RESET}  "
-        f"{ANSI_BOLD}{led_sgr}{led_glyph} {led_lbl}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
-        f"{muted}│{ANSI_RESET}  {cheat_part}",
+        f"{ANSI_BOLD}{led_sgr}{led_glyph} {led_lbl}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+        f"{api_part}",
         inner_w,
     )
-    return _bento_box("機", "ACTIVE CARTRIDGE · ROM GENIE", [row], box_w, active=state.booted)
+
+    # Line 2: ROM Genie active cheat code, placement, and full warnings / agent interface (marquee-scrolls if wide!).
+    cheat = spec.active_cheat
+    if cheat is not None:
+        tail_plain = ""
+        tail_styled = ""
+        has_warns = bool(state.host_warnings)
+        if has_warns:
+            warn_sgr = default_role_sgr("warn")
+            joined_warns = " · ".join(state.host_warnings)
+            tail_plain = f"  {joined_warns}"
+            tail_styled = f"  {warn_sgr}{joined_warns}{ANSI_RESET}"
+        elif cheat.agent_interface.is_configured:
+            iface_tag = cheat.agent_interface.summary_tag()
+            tail_plain = f" · {iface_tag}"
+            tail_styled = f" {muted}· {iface_tag}{ANSI_RESET}"
+
+        plain_line2 = f"ROM GENIE {cheat.code} {cheat.name} [{cheat.placement.label}]{tail_plain}"
+        if visual_cell_width(plain_line2) <= inner_w:
+            row2 = _pad(
+                f"{ANSI_BOLD}{red}ROM GENIE{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
+                f"{ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
+                f"{cream}{cheat.name}{ANSI_RESET} "
+                f"{muted}[{cheat.placement.label}]{ANSI_RESET}"
+                f"{tail_styled}",
+                inner_w,
+            )
+        else:
+            scrolled, _ = _callout_marquee(plain_line2, inner_w, now_ts)
+            scroll_sgr = default_role_sgr("warn") if has_warns else cream
+            row2 = _pad(f"{scroll_sgr}{scrolled}{ANSI_RESET}", inner_w)
+    else:
+        if state.host_warnings:
+            warn_sgr = default_role_sgr("warn")
+            plain_w = "ROM GENIE (no cheat code)  " + " · ".join(state.host_warnings)
+            scrolled, _ = _callout_marquee(plain_w, inner_w, now_ts)
+            row2 = _pad(f"{warn_sgr}{scrolled}{ANSI_RESET}", inner_w)
+        else:
+            row2 = _pad(f"{muted}ROM GENIE (no cheat code){ANSI_RESET}", inner_w)
+
+    return _bento_box("機", "ACTIVE CARTRIDGE · ROM GENIE", [row1, row2], box_w, active=state.booted)
 
 
 class TtsPanel:

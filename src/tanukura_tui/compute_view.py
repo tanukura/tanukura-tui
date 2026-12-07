@@ -888,7 +888,7 @@ def _cart_throughput_rows(view: ComputeView, width: int) -> list[str]:
             ),
             f"{s_turns}t" if s_turns > 0 else "",
         ]
-        entries.append(("双", grp_name, tp_e2e or tp_tg or tp_avg, " · ".join(p for p in tp_det if p), "ok"))
+        entries.append(("双", grp_name, tp_tg or tp_avg or tp_e2e, " · ".join(p for p in tp_det if p), "ok"))
 
     for dev in remote_singles:
         live = dev.decode_tps or _device_effective_tps(dev)
@@ -1871,7 +1871,7 @@ def render_panel(
     if use_callout:
         from tanukura_tui.console_deck import ACTIVE_CALLOUT_OFFSET_ROWS, render_active_cart_callout
 
-        callout_lines = render_active_cart_callout(console_deck, callout_w)
+        callout_lines = render_active_cart_callout(console_deck, callout_w, now_ts=now_ts)
         callout_shift = ACTIVE_CALLOUT_OFFSET_ROWS
 
     # Build the ordered list of live Bento boxes: (raw box lines of width `box_w`, is_boxed).
@@ -1909,7 +1909,7 @@ def render_panel(
                             _tp_total_rows(
                                 members,
                                 inner_w,
-                                tp_live_tps=view.sample.cart_sparks_tps if view.sample else 0.0,
+                                tp_live_tps=(view.sample.cart_sparks_decode_tps or view.sample.cart_sparks_tps) if view.sample else 0.0,
                                 tp_avg_tps=view.sample.cart_sparks_avg_tps if view.sample else 0.0,
                             )
                         )
