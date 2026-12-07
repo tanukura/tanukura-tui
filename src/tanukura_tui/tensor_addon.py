@@ -34,15 +34,40 @@ _NOTE = "tanukura-tui-addon.json"  # inside .git: never shows up as a change in 
 _HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def _sibling_workspace_dir() -> Path | None:
+    """Find a sibling `tanukura-tensor` checkout (e.g. monorepo/workspace layout) with a venv."""
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        cand = parent / "tanukura-tensor"
+        if (cand / ".git").exists() and venv_python(cand) is not None:
+            return cand
+    return None
+
+
 def default_dir() -> Path:
     if env := os.environ.get("TANUKURA_TENSOR_DIR"):
         return Path(env)
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "share")
-    return Path(base) / "Tanukura" / "tanukura-tensor"
+    standard = Path(base) / "Tanukura" / "tanukura-tensor"
+    if (standard / ".git").exists() or venv_python(standard) is not None:
+        return standard
+    sibling = _sibling_workspace_dir()
+    if sibling is not None:
+        return sibling
+    return standard
 
 
 def _git(*args: str, cwd: Path | None = None) -> str:
-    out = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+    out = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     return out.stdout.strip()
 
 
@@ -141,8 +166,9 @@ def ensure_services(dest: Path | None = None, *, timeout: float = 10.0, python: 
     if not autostart_with_tui(dest):
         return {"installed": True, "autostart": False, "dir": str(dest)}
     try:
-        out = run([str(py), "-m", "tanukura_tensor.cli", "services", "ensure"], cwd=dest, capture_output=True,
-                  text=True, timeout=timeout + 60, creationflags=_HIDDEN,
+        out = run([str(py), "-m", "tanukura_tensor.cli", "services", "ensure"], cwd=dest,
+                  stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                  encoding="utf-8", errors="replace", timeout=timeout + 60, creationflags=_HIDDEN,
                   env=os.environ | {"PYTHONUTF8": "1"})
     except (OSError, subprocess.SubprocessError) as exc:
         return {"installed": True, "dir": str(dest), "error": f"could not start the services: {exc}"}

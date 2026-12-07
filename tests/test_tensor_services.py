@@ -54,7 +54,21 @@ def test_ensure_services_runs_the_addon_hidden_from_its_own_venv(tmp_path):
     assert argv[:4] == [str(tensor_addon.venv_python(dest)), "-m", "tanukura_tensor.cli", "services"]
     assert argv[4] == "ensure"
     assert kw["cwd"] == dest and kw["creationflags"] == HIDDEN and kw["capture_output"] is True
+    assert kw["encoding"] == "utf-8" and kw["errors"] == "replace"
+    assert kw["stdin"] == subprocess.DEVNULL
     assert kw["env"]["PYTHONUTF8"] == "1"
+
+
+def test_default_dir_discovers_sibling_workspace_checkout(tmp_path, monkeypatch):
+    monkeypatch.delenv("TANUKURA_TENSOR_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty-localappdata"))
+    sibling = tmp_path / "workspace" / "tanukura-tensor"
+    (sibling / ".git").mkdir(parents=True)
+    py = sibling / ".venv" / "Scripts" / "python.exe" if os.name == "nt" else sibling / ".venv" / "bin" / "python"
+    py.parent.mkdir(parents=True)
+    py.write_text("", encoding="utf-8")
+    monkeypatch.setattr(tensor_addon, "_sibling_workspace_dir", lambda: sibling)
+    assert tensor_addon.default_dir() == sibling
 
 
 def test_ensure_services_does_nothing_when_the_addon_is_not_installed(tmp_path):
