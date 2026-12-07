@@ -923,15 +923,27 @@ class RomGeniePanel:
             vram_w = 0
             plc_w = 0
 
+        def _model_label(c: CheatCode) -> str:
+            alias = c.primary_model_alias
+            if not alias:
+                return "—"
+            if len(c.models) > 1:
+                return f"{alias} (+{len(c.models) - 1})"
+            return alias
+
+        max_model_w = min(28, max(5, max((visual_cell_width(_model_label(c)) for c in all_codes), default=5)))
         fixed_w = prefix_w + code_w + gap + grp_w + gap + (gap + vram_w + plc_w if plc_w else 0)
         rem_w = max(10, inner_w - fixed_w)
-        if rem_w >= 34:
-            # Keep NAME compact (cut-off names smoothly marquee-scroll) so MODEL moves left with generous width.
-            name_w = min(26, max(14, (rem_w - gap) * 2 // 5))
-            model_w = max(16, rem_w - gap - name_w)
+        if rem_w >= 40 + gap + min(10, max_model_w):
+            # Target 40-char NAME rail; collapse MODEL snugly to the widest AKA present.
+            name_w = 40
+            model_w = min(max_model_w, rem_w - gap - name_w)
+        elif rem_w >= 28:
+            model_w = min(max_model_w, max(10, (rem_w - gap) // 3))
+            name_w = min(40, max(14, rem_w - gap - model_w))
         else:
             model_w = 0
-            name_w = rem_w
+            name_w = min(40, rem_w)
 
         hdr_parts = [
             " " * prefix_w,
@@ -987,12 +999,8 @@ class RomGeniePanel:
 
                 parts = [f"{ptr} {marks} ", code_col, " " * gap, grp_col, " " * gap, name_col]
                 if model_w:
-                    m_txt = cheat.primary_model_name
-                    if m_txt and len(cheat.models) > 1:
-                        suffix = f" (+{len(cheat.models) - 1})"
-                        if visual_cell_width(m_txt) + len(suffix) <= model_w:
-                            m_txt = f"{m_txt}{suffix}"
-                    parts.extend([" " * gap, f"{muted}{_clip_pad(m_txt or '—', model_w)}{ANSI_RESET}"])
+                    m_txt = _model_label(cheat)
+                    parts.extend([" " * gap, f"{muted}{_clip_pad(m_txt, model_w)}{ANSI_RESET}"])
                 if plc_w:
                     if cheat.size_gb >= 1.0:
                         vram_txt = f"{_clip_pad(f'{cheat.size_gb:.0f}G', 4, right=True)} · "
@@ -1038,14 +1046,17 @@ class RomGeniePanel:
             pair_w = box_w + gap_cols + audit_w
             pad_left = max(1, (w - pair_w) // 2)
             audit_x = pad_left + box_w + gap_cols
-            cat_w = pair_w
+            # Catalog expands wider than Workshop + Host Audit to fit full 40-char names + model AKAs cleanly.
+            cat_w = max(pair_w, w - 2) if w >= 24 else w
+            cat_pad_left = max(0, (w - cat_w) // 2)
         else:
             audit_w = 0
             avail_main = max(8, w - 2) if (origin is not None and w >= 24) else w
             box_w = min(avail_main, BENTO_MAX_OUTER_WIDTH)
             pad_left = max(0, (w - box_w) // 2)
             audit_x = 0
-            cat_w = box_w
+            cat_w = max(box_w, w - 2) if w >= 24 else w
+            cat_pad_left = max(0, (w - cat_w) // 2)
 
         inner_w = max(12, box_w - 4)
         fields = self._fields()
@@ -1131,11 +1142,12 @@ class RomGeniePanel:
         if side_audit and audit_box:
             protected.append((audit_x, top_push, audit_w, len(audit_box)))
 
+        cat_left_margin = " " * cat_pad_left
         cat_y0 = top_push + top_h + gap
         for i, c_ln in enumerate(cat_box):
             if cat_y0 + i < len(lines):
-                lines[cat_y0 + i] = _pad(f"{left_margin}{c_ln}", w)
-        protected.append((pad_left, cat_y0, cat_w, len(cat_box)))
+                lines[cat_y0 + i] = _pad(f"{cat_left_margin}{c_ln}", w)
+        protected.append((cat_pad_left, cat_y0, cat_w, len(cat_box)))
 
         if origin is not None:
             lines = apply_canvas_circle_pattern(

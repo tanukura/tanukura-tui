@@ -43,6 +43,7 @@ __all__ = [
     "COMPUTE_PLACEMENT_LABELS",
     "HOST_DISPLAY_NAMES",
     "ICONIC_GENIE_HALF_WORDS",
+    "MODEL_DISPLAY_ALIASES",
     "SPARK_ATTENTIONS",
     "VRAM_HOSTS",
     "CheatAgentInterface",
@@ -60,6 +61,7 @@ __all__ = [
     "forma_local_agent_interface",
     "generate_cheat_hex_code",
     "group_cheat_codes",
+    "model_display_alias",
     "normalize_cheat_hex_code",
     "parse_comfyui_workflow_json",
     "placement_preset",
@@ -149,6 +151,52 @@ def normalize_cheat_hex_code(raw: str) -> str:
     if len(cleaned) != 8:
         return ""
     return f"{cleaned[:4]}-{cleaned[4:]}"
+
+
+_WEIGHT_EXTENSIONS: tuple[str, ...] = (".safetensors", ".ckpt", ".gguf", ".pt", ".pth", ".bin", ".onnx")
+
+MODEL_DISPLAY_ALIASES: dict[str, str] = {
+    "anima-base-v1.0.safetensors": "Anima Base v1",
+    "anima-preview3-base.safetensors": "Anima Preview 3",
+    "minimax_h3_fl2va_pruned_int8_convrot.safetensors": "MiniMax H3 FL2VA",
+    "moge_2_vitl_normal_fp16.safetensors": "MoGe-2 ViT-L",
+    "pixal3d_int8_convrot.safetensors": "Pixal3D Int8",
+    "trellis_2_int8_convrot.safetensors": "TRELLIS.2 Int8",
+    "z_image_turbo_bf16.safetensors": "Z-Image-Turbo",
+}
+
+_NOISY_MODEL_SUFFIXES: tuple[str, ...] = (
+    "_pruned_int8_convrot",
+    "_int8_convrot",
+    "_convrot",
+    "_comfyui_bf16",
+    "_comfyui_fp16",
+    "_comfyui",
+    "_fp8_e4m3fn",
+    "_e4m3fn",
+    "_scaled",
+    "_pruned",
+)
+
+
+def model_display_alias(name: str) -> str:
+    """Return a concise, human-readable AKA for a model filename or index label."""
+    raw = Path(str(name or "").strip()).name if str(name or "").strip() else ""
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low in MODEL_DISPLAY_ALIASES:
+        return MODEL_DISPLAY_ALIASES[low]
+    for ext in _WEIGHT_EXTENSIONS:
+        if low.endswith(ext):
+            stem = raw[: -len(ext)]
+            stem_low = stem.lower()
+            for suffix in _NOISY_MODEL_SUFFIXES:
+                if stem_low.endswith(suffix):
+                    stem = stem[: -len(suffix)]
+                    stem_low = stem.lower()
+            return stem.replace("_", " ").strip()
+    return raw
 
 
 def generate_cheat_hex_code(
@@ -583,6 +631,11 @@ class CheatCode:
         if not raw:
             return ""
         return Path(raw).name
+
+    @property
+    def primary_model_alias(self) -> str:
+        """Concise human-readable AKA for the primary model dependency."""
+        return model_display_alias(self.primary_model_name)
 
     def with_placement(self, placement: CheatComputePlacement) -> CheatCode:
         iface = self.agent_interface

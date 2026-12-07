@@ -933,16 +933,23 @@ def test_audit_bento_fixed_26_tall_double_catalog_height_and_name_marquee(tmp_pa
     prev_spacing = get_bento_spacing()
     try:
         set_bento_spacing("relaxed")
-        lines_tall = [_strip(ln) for ln in panel.render(150, 72)]
+        lines_tall = [_strip(ln) for ln in panel.render(180, 72)]
         cat_top = next(i for i, ln in enumerate(lines_tall) if "CHEAT CODE CATALOG" in ln)
         # top_push (1) + top_h (26) + relaxed v_gap (3) == 30
         assert cat_top == 30
+        # Catalog expands wider than Workshop + Host Audit (near full drawer width)
+        ws_top = next(ln for ln in lines_tall if "CHEAT WORKSHOP" in ln)
+        cat_top_ln = lines_tall[cat_top]
+        assert (len(cat_top_ln) - len(cat_top_ln.lstrip())) < (len(ws_top) - len(ws_top.lstrip()))
         hdr_idx = next(i for i, ln in enumerate(lines_tall) if "CODE" in ln and "MODEL" in ln and "PLACEMENT" in ln)
-        # MODEL column sits left of center, with generous width compared to NAME
-        assert lines_tall[hdr_idx].index("MODEL") - lines_tall[hdr_idx].index("NAME") <= 28
+        # NAME column is 40 chars wide (+2 gap = 42), and MODEL uses concise AKAs collapsed to widest needed
+        assert lines_tall[hdr_idx].index("MODEL") - lines_tall[hdr_idx].index("NAME") == 42
+        assert lines_tall[hdr_idx].index("VRAM") - lines_tall[hdr_idx].index("MODEL") <= 30
         # Tall catalog shows >=24 cheat rows (double the old ~12-row cap!)
         data_rows = [ln for ln in lines_tall[hdr_idx + 2 :] if "[" in ln and "]" in ln and "-" in ln]
         assert len(data_rows) >= 24
+        # Raw verbose filenames like `.safetensors` are replaced with concise AKAs in the MODEL column
+        assert not any(".safetensors" in ln for ln in data_rows)
     finally:
         set_bento_spacing(prev_spacing)
 
