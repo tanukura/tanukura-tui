@@ -978,3 +978,52 @@ def test_audit_bento_fixed_26_tall_double_catalog_height_and_name_marquee(tmp_pa
     rows1 = [ln for ln in r1[h0 + 2 :] if "[" in ln and "]" in ln and "5060 Ti" in ln]
     assert rows0 != rows1  # cut-off names visibly scrolled
     assert {ln.index("5060 Ti") for ln in rows0} == {ln.index("5060 Ti") for ln in rows1}
+
+
+def test_shippo_rain_occasionally_prints_expanding_tanuki_water_droplet() -> None:
+    """Occasional Shippō raindrops stamp a shimmering `狸` seed and expand a `狸` water-pattern print across the lattice."""
+    from tanukura_tui.ui import (
+        apply_canvas_circle_pattern,
+        get_wave_animator,
+        set_wave_animation_enabled,
+        visual_cell_width,
+    )
+
+    anim = get_wave_animator()
+    prev_enabled = anim.enabled
+    try:
+        set_wave_animation_enabled(True)
+        anim.reset(seed=7)
+        anim._style_id = "shippo"
+        anim._last_ts = 100.0
+        # Inject one `狸` droplet centered at (40, 14) and verify its print expands cleanly over time!
+        anim._shippo_drops = [[40.0, 14.0, 0.20, 3.0, 10.0, 1.0, 0.5, 1.0]]
+        anim._rebuild_shippo_wave_field(80, 28)
+
+        early_lit = [(i % 80, i // 80) for i, v in enumerate(anim._shippo_tanuki) if v > 0.05]
+        assert early_lit
+        assert anim.shippo_tanuki_seed("shippo", 40, 14) > 0.5
+
+        # Canvas renders the shimmering `狸` impact seed while preserving exact visual cell width on EVERY row
+        rendered = apply_canvas_circle_pattern(
+            [" " * 80 for _ in range(28)],
+            80,
+            background_id="shippo",
+            now_ts=100.0,
+        )
+        assert all(visual_cell_width(ln) == 80 for ln in rendered)
+        assert any("狸" in _strip(ln) for ln in rendered)
+
+        # Advance 0.9s -> the `狸` water-pattern print expands significantly outward across the Shippō lattice
+        anim._shippo_drops = [[40.0, 14.0, 1.10, 3.0, 10.0, 1.0, 0.5, 1.0]]
+        anim._rebuild_shippo_wave_field(80, 28)
+        later_lit = [(i % 80, i // 80) for i, v in enumerate(anim._shippo_tanuki) if v > 0.05]
+        early_span = max(x for x, _ in early_lit) - min(x for x, _ in early_lit)
+        later_span = max(x for x, _ in later_lit) - min(x for x, _ in later_lit)
+        assert later_span > early_span + 6
+        assert len(later_lit) > len(early_lit)
+        # Seed fades away cleanly after 0.55s while the expanding pattern print keeps glowing
+        assert anim.shippo_tanuki_seed("shippo", 40, 14) == 0.0
+    finally:
+        anim.reset()
+        set_wave_animation_enabled(prev_enabled)

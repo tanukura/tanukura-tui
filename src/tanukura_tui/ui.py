@@ -271,6 +271,31 @@ _DOWNPOUR_DROP_CORE = (254, 202, 202)  # White-hot crimson droplet core (#FECACA
 _DOWNPOUR_DROP_RED = (239, 68, 68)     # Intense downpour droplet red (#EF4444)
 _DOWNPOUR_WAVE_RED = (224, 62, 38)     # Intense downpour colliding crest (#E03E26)
 
+# 16×16 calligraphy bitmap of `狸` (犭 + 里) projected as an expanding water-pattern crest on Shippō raindrops.
+_TANUKI_KANJI_MASK: tuple[str, ...] = (
+    "................",
+    "....#...#######.",
+    "..#.#...#..#..#.",
+    ".#..#...#..#..#.",
+    "#...#...#######.",
+    "....#...#..#..#.",
+    "....#...#..#..#.",
+    "...##...#..#..#.",
+    "..#.#...#######.",
+    ".#..#......#....",
+    "#...#......#....",
+    "....#...#######.",
+    "....#......#....",
+    "....#......#....",
+    "..###.##########",
+    "................",
+)
+_TANUKI_MASK_SIZE: int = len(_TANUKI_KANJI_MASK)
+_TANUKI_PRINT_PROB: float = 0.16
+_TANUKI_MAX_CONCURRENT: int = 2
+_TANUKI_WATER_CREST_CALM: tuple[int, int, int] = (186, 230, 253)  # #BAE6FD pearlescent water crest
+_TANUKI_WATER_CREST_WARM: tuple[int, int, int] = (248, 113, 113)  # #F87171 Tanukura vermilion crest tint
+
 # Kintsugi Molten Gold palette for Kikkō hexagonal armor
 _KIKKO_KINTSUGI_GOLD: tuple[tuple[int, int, int], tuple[int, int, int]] = (
     (253, 224, 71),   # Inner hex core: Bright Kintsugi Gold (#FDE047)
@@ -341,7 +366,7 @@ class SeigaihaWaveAnimator:
         self._asanoha_hue_seed: int = 0
         # Shippō continuous multi-raindrop wave-superposition state
         self.rain_intensity: str = DEFAULT_RAIN_INTENSITY
-        # Each drop: `[cx, cy, age_sec, lifetime_sec, speed_cols_s, amp, red_jitter]`
+        # Each drop: `[cx, cy, age_sec, lifetime_sec, speed_cols_s, amp, red_jitter, tanuki_flag]`
         self._shippo_drops: list[list[float]] = []
         self._shippo_spawn_acc: float = 0.0
         self._shippo_field_w: int = 0
@@ -349,6 +374,8 @@ class SeigaihaWaveAnimator:
         self._shippo_wave_sum: list[float] = []
         self._shippo_collision: list[float] = []
         self._shippo_splash: list[float] = []
+        self._shippo_tanuki: list[float] = []
+        self._shippo_tanuki_seeds: dict[tuple[int, int], float] = {}
         # Kikkō continuous 1..4 concurrent kintsugi hex trails `[chain_map, pos, speed, chain_len]`
         self._kikko_streams: list[list[Any]] = []
         self._kikko_target_count: int = 2
@@ -370,6 +397,8 @@ class SeigaihaWaveAnimator:
         self._shippo_wave_sum = []
         self._shippo_collision = []
         self._shippo_splash = []
+        self._shippo_tanuki = []
+        self._shippo_tanuki_seeds = {}
         self._kikko_streams = []
         self._kagome_beams = []
 
@@ -468,28 +497,57 @@ class SeigaihaWaveAnimator:
             available = [k for k in available if k != prev_horizon]
         return self._rng.choice(available)
 
-    def _spawn_shippo_drop(self, width: int, height: int, *, initial_age: float = 0.0) -> list[float]:
-        """Create one random raindrop `[cx, cy, age, lifetime, speed, amp, red_jitter]`."""
+    def _spawn_shippo_drop(
+        self,
+        width: int,
+        height: int,
+        *,
+        initial_age: float = 0.0,
+        force_tanuki: bool = False,
+    ) -> list[float]:
+        """Create one random raindrop `[cx, cy, age, lifetime, speed, amp, red_jitter, tanuki_flag]`."""
+        active_tanuki = sum(1 for d in self._shippo_drops if len(d) >= 8 and d[7] > 0.5)
+        is_tanuki = force_tanuki or (
+            width >= 20
+            and height >= 10
+            and active_tanuki < _TANUKI_MAX_CONCURRENT
+            and self._rng.random() < _TANUKI_PRINT_PROB
+        )
+        if is_tanuki:
+            x_pad = min(8.0, max(3.0, width * 0.16))
+            y_pad = min(4.0, max(1.5, height * 0.18))
+            cx = self._rng.uniform(x_pad, max(x_pad + 1.0, float(width) - x_pad - 1.0))
+            cy = self._rng.uniform(y_pad, max(y_pad + 1.0, float(height) - y_pad - 1.0))
+            lifetime = self._rng.uniform(2.6, 3.4)
+            speed = self._rng.uniform(8.8, 11.2)
+            amp = self._rng.uniform(0.92, 1.15)
+            red_jitter = self._rng.uniform(0.0, 1.0)
+            return [cx, cy, initial_age, lifetime, speed, amp, red_jitter, 1.0]
+
         cx = self._rng.uniform(3.0, max(4.0, float(width - 4)))
         cy = self._rng.uniform(1.5, max(2.5, float(height - 2)))
         lifetime = self._rng.uniform(1.85, 2.85)
         speed = self._rng.uniform(11.5, 15.0)
         amp = self._rng.uniform(0.78, 1.08)
         red_jitter = self._rng.uniform(0.0, 1.0)
-        return [cx, cy, initial_age, lifetime, speed, amp, red_jitter]
+        return [cx, cy, initial_age, lifetime, speed, amp, red_jitter, 0.0]
 
     def _rebuild_shippo_wave_field(self, width: int, height: int) -> None:
-        """Compute 2D capillary water-wave superposition & constructive/destructive interference across all drops."""
+        """Compute 2D capillary water-wave superposition, interference & occasional expanding `狸` water prints."""
         n = width * height
         wave_sum = [0.0] * n
         pos_sum = [0.0] * n
         pos_max = [0.0] * n
         splash = [0.0] * n
+        tanuki_field = [0.0] * n
+        tanuki_seeds: dict[tuple[int, int], float] = {}
 
         packet_len = 10.5
         lead_pad = 1.3
 
-        for cx, cy, age, lifetime, speed, amp, _rj in self._shippo_drops:
+        for d_item in self._shippo_drops:
+            cx, cy, age, lifetime, speed, amp = d_item[0], d_item[1], d_item[2], d_item[3], d_item[4], d_item[5]
+            tanuki_flag = d_item[7] if len(d_item) >= 8 else 0.0
             r_front = age * speed
             # Droplet center impact splash (`age < 0.30s`)
             if age < 0.30:
@@ -507,6 +565,47 @@ class SeigaihaWaveAnimator:
                             sv = sp_fade * (1.0 - d / 2.6)
                             if sv > splash[row_off + rx]:
                                 splash[row_off + rx] = sv
+
+            # Occasional `狸` crest droplet: brief shimmering `狸` seed on impact + expanding `狸` pattern print!
+            if tanuki_flag > 0.5:
+                if age < 0.55:
+                    seed_fade = max(0.0, 1.0 - (age / 0.55))
+                    sc = max(0, min(width - 2, int(round(cx))))
+                    sr = max(0, min(height - 1, int(round(cy))))
+                    if seed_fade > tanuki_seeds.get((sc, sr), 0.0):
+                        tanuki_seeds[(sc, sr)] = seed_fade
+
+                if 0.08 <= age < lifetime:
+                    prog = age / max(0.1, lifetime)
+                    fade_in = min(1.0, (age - 0.08) / 0.27)
+                    fade_out = 1.0 if prog < 0.55 else max(0.0, 1.0 - (prog - 0.55) / 0.45)
+                    print_env = amp * fade_in * fade_out
+                    if print_env > 0.04:
+                        half_r = 2.4 + age * speed * 0.58
+                        tx0 = max(0, int(cx - half_r))
+                        tx1 = min(width - 1, int(cx + half_r))
+                        ty0 = max(0, int(cy - half_r * 0.5))
+                        ty1 = min(height - 1, int(cy + half_r * 0.5))
+                        inv_span = 0.5 / half_r
+                        for ry in range(ty0, ty1 + 1):
+                            dy2 = (float(ry) - cy) * 2.0
+                            v = dy2 * inv_span + 0.5
+                            if v < 0.0 or v >= 1.0:
+                                continue
+                            mv = int(v * _TANUKI_MASK_SIZE)
+                            mask_row = _TANUKI_KANJI_MASK[mv]
+                            row_off = ry * width
+                            for rx in range(tx0, tx1 + 1):
+                                dx = float(rx) - cx
+                                u = dx * inv_span + 0.5
+                                if u < 0.0 or u >= 1.0:
+                                    continue
+                                if mask_row[int(u * _TANUKI_MASK_SIZE)] == "#":
+                                    d_c = math.hypot(dx, dy2)
+                                    shimmer = 0.82 + 0.18 * math.cos(d_c * 0.85 - age * 5.5)
+                                    val = min(1.0, print_env * shimmer)
+                                    if val > tanuki_field[row_off + rx]:
+                                        tanuki_field[row_off + rx] = val
 
             r_outer = r_front + lead_pad
             r_inner = max(0.0, r_front - packet_len)
@@ -553,6 +652,14 @@ class SeigaihaWaveAnimator:
         self._shippo_wave_sum = wave_sum
         self._shippo_collision = collision
         self._shippo_splash = splash
+        self._shippo_tanuki = tanuki_field
+        self._shippo_tanuki_seeds = tanuki_seeds
+
+    def shippo_tanuki_seed(self, style_id: str, col: int, row: int) -> float:
+        """Return `0.0..1.0` fade strength if `(col, row)` is an active `狸` droplet impact seed."""
+        if not self.enabled or style_id != "shippo":
+            return 0.0
+        return self._shippo_tanuki_seeds.get((col, row), 0.0)
 
     def _spawn_kikko_stream(self, width: int, height: int, *, initial_pos: float = 0.25) -> list[Any]:
         """Build one connected 6..9 hexagon Kintsugi seam path on a fresh part of the page."""
@@ -813,10 +920,18 @@ class SeigaihaWaveAnimator:
             sp = self._shippo_splash[idx]
             w_val = self._shippo_wave_sum[idx]
             coll = self._shippo_collision[idx]
+            tk = self._shippo_tanuki[idx] if idx < len(self._shippo_tanuki) else 0.0
             lvl = SHIPPO_RAIN_LEVELS.get(self.rain_intensity, SHIPPO_RAIN_LEVELS[DEFAULT_RAIN_INTENSITY])
             heat = float(lvl["heat"])  # 0.0 on sprinkles -> 0.55 on storm -> 1.0 on downpour!
 
-            if sp > 0.06:
+            if tk > 0.05:
+                # Expanding `狸` water-pattern crest: pearlescent aqua-silver warming toward Tanukura vermilion!
+                inten = min(1.0, max(tk * 0.96, sp * 1.1, w_val * 0.85))
+                crest_rgb = _lerp_rgb(_TANUKI_WATER_CREST_CALM, _TANUKI_WATER_CREST_WARM, 0.28 + 0.58 * heat)
+                if sp > 0.15:
+                    crest_rgb = _lerp_rgb(crest_rgb, _SHIPPO_RAINDROP_RINGS[0], min(0.65, sp))
+                rgb = crest_rgb
+            elif sp > 0.06:
                 inten = min(1.0, sp * 1.25)
                 # At downpour intensity, impacting droplets blaze white-coral -> Vermilion Red!
                 calm_drop = _SHIPPO_RAINDROP_RINGS[0]
@@ -2081,10 +2196,14 @@ def apply_canvas_circle_pattern(
             glyph_row = glyph_rows[y]
             parts: list[str] = []
             cur_sgr = ""
+            skip_next = False
 
             for x in range(w):
                 ch, sgr, cw = grid_row[x]
                 if cw == 0:
+                    continue
+                if skip_next:
+                    skip_next = False
                     continue
                 if blocked_row[x]:
                     if sgr != cur_sgr:
@@ -2102,6 +2221,32 @@ def apply_canvas_circle_pattern(
                         dist = 1
                     elif dist > 2 and far_row[x]:
                         dist = 2
+
+                # Occasional Shippō raindrop impact blooms a shimmering `狸` glyph seed (2 cells wide, open canvas only).
+                if (
+                    use_wave
+                    and bg_style == "shippo"
+                    and dist > 1
+                    and x + 1 < w
+                    and not blocked_row[x + 1]
+                    and grid_row[x + 1][2] == 1
+                ):
+                    seed_fade = _WAVE_ANIMATOR.shippo_tanuki_seed(bg_style, x + sx, y + sy)
+                    if seed_fade > 0.08:
+                        lvl_s = SHIPPO_RAIN_LEVELS.get(_WAVE_ANIMATOR.rain_intensity, SHIPPO_RAIN_LEVELS[DEFAULT_RAIN_INTENSITY])
+                        seed_rgb = _lerp_rgb(_TANUKI_WATER_CREST_CALM, _TANUKI_WATER_CREST_WARM, 0.30 + 0.55 * float(lvl_s["heat"]))
+                        base_rgb = rgb_by_dist[dist if dist < 3 else 3]
+                        halo_atten = 0.64 if dist == 2 else 1.0
+                        r_s, g_s, b_s = _lerp_rgb(base_rgb, seed_rgb, min(1.0, seed_fade * halo_atten))
+                        seed_sgr = fg_hex(f"#{r_s:02X}{g_s:02X}{b_s:02X}")
+                        if seed_sgr != cur_sgr:
+                            if cur_sgr:
+                                parts.append(ANSI_RESET)
+                            parts.append(seed_sgr)
+                            cur_sgr = seed_sgr
+                        parts.append("狸")
+                        skip_next = True
+                        continue
 
                 glyph = glyph_row[x]
                 if glyph == " ":
@@ -2233,10 +2378,14 @@ def apply_canvas_circle_pattern(
         acrylic_row = acrylic_interior[y] if acrylic_interior is not None else None
         parts = []
         cur_sgr = ""
+        skip_next = False
 
         for x in range(w):
             ch, sgr, cw = grid_row[x]
             if cw == 0:
+                continue
+            if skip_next:
+                skip_next = False
                 continue
             if blocked_row[x]:
                 if acrylic_row is not None and acrylic_row[x]:
@@ -2271,15 +2420,6 @@ def apply_canvas_circle_pattern(
                 parts.append(ch)
                 continue
 
-            raw_glyph = src_glyph_row[x]
-            glyph = flip_braille_vertical(raw_glyph) if in_reflection else raw_glyph
-            if glyph == " ":
-                if cur_sgr:
-                    parts.append(ANSI_RESET)
-                    cur_sgr = ""
-                parts.append(" ")
-                continue
-
             halo_atten = 0.24 if near_row[x] else (0.64 if far_row[x] else 1.0)
             if in_reflection:
                 eff_atten = v_atten * h_atten[x] * halo_atten
@@ -2292,6 +2432,39 @@ def apply_canvas_circle_pattern(
                 ramp_idx = 0
             elif ramp_idx > 6:
                 ramp_idx = 6
+
+            # Occasional Shippō raindrop impact blooms a shimmering `狸` glyph seed (2 cells wide, open canvas only).
+            if (
+                use_wave
+                and bg_style == "shippo"
+                and not in_reflection
+                and x + 1 < w
+                and not blocked_row[x + 1]
+                and grid_row[x + 1][2] == 1
+            ):
+                seed_fade = _WAVE_ANIMATOR.shippo_tanuki_seed(bg_style, x + sx, y + sy)
+                if seed_fade > 0.08 and eff_atten > 0.20:
+                    lvl_s = SHIPPO_RAIN_LEVELS.get(_WAVE_ANIMATOR.rain_intensity, SHIPPO_RAIN_LEVELS[DEFAULT_RAIN_INTENSITY])
+                    seed_rgb = _lerp_rgb(_TANUKI_WATER_CREST_CALM, _TANUKI_WATER_CREST_WARM, 0.30 + 0.55 * float(lvl_s["heat"]))
+                    r_s, g_s, b_s = _lerp_rgb(ramp_rgb[ramp_idx], seed_rgb, min(1.0, seed_fade * eff_atten))
+                    seed_sgr = fg_hex(f"#{r_s:02X}{g_s:02X}{b_s:02X}")
+                    if seed_sgr != cur_sgr:
+                        if cur_sgr:
+                            parts.append(ANSI_RESET)
+                        parts.append(seed_sgr)
+                        cur_sgr = seed_sgr
+                    parts.append("狸")
+                    skip_next = True
+                    continue
+
+            raw_glyph = src_glyph_row[x]
+            glyph = flip_braille_vertical(raw_glyph) if in_reflection else raw_glyph
+            if glyph == " ":
+                if cur_sgr:
+                    parts.append(ANSI_RESET)
+                    cur_sgr = ""
+                parts.append(" ")
+                continue
 
             target_sgr = ramp_sgr[ramp_idx]
             if use_wave and (not in_reflection or not src_blocked_row[x]):
