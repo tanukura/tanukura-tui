@@ -35,7 +35,6 @@ from tanukura_tui.console_deck import (
     _bento_box,
     _pad,
 )
-from tanukura_tui.engine import truncate_ansi_cells
 from tanukura_tui.rom_genie import (
     COMPUTE_PLACEMENTS,
     SPARK_ATTENTIONS,
@@ -61,8 +60,67 @@ _SINGLE_HOSTS: tuple[str, ...] = ("spire-gpu", "spark-a", "spark-b")
 _RESERVE_PRESETS: tuple[int, ...] = (4, 8, 12, 16)
 _FAVORITE_KEYS: tuple[str, ...] = ("alt-f", "alt+f", "m-f", "meta+f", "\x1bf")
 _BENTO_JUMP_KEYS: tuple[str, ...] = ("shift-tab", "backtab", "s-tab", "\x1b[z")
+_AUDIT_BENTO_OUTER_HEIGHT: int = 26
+_AUDIT_BENTO_BODY_ROWS: int = _AUDIT_BENTO_OUTER_HEIGHT - 2  # top + bottom borders
+_CATALOG_MAX_BODY_ROWS: int = 36
 
 __all__ = ["RomGeniePanel"]
+
+
+def _clip_plain_cells(text: str, width: int) -> str:
+    """Clip plain unstyled text to at most `width` terminal visual cells (no ANSI codes added)."""
+    w = max(0, int(width))
+    if w == 0:
+        return ""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        cw = visual_cell_width(ch)
+        if used + cw > w:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out)
+
+
+def _marquee_pad(
+    text: str,
+    width: int,
+    now_ts: float,
+    *,
+    hold_start_s: float = 1.5,
+    hold_end_s: float = 1.2,
+    chars_per_sec: float = 4.0,
+) -> str:
+    """Render `text` into exact `width` cells; smoothly scroll horizontally when it overflows."""
+    w = max(0, int(width))
+    if w == 0:
+        return ""
+    clean = str(text or "")
+    vw = visual_cell_width(clean)
+    if vw <= w:
+        return clean + " " * (w - vw)
+
+    # Find the earliest character index whose suffix fits completely inside `w` cells.
+    max_start = 0
+    for idx in range(1, len(clean) + 1):
+        max_start = idx
+        if visual_cell_width(clean[idx:]) <= w:
+            break
+    steps = max(1, max_start)
+    speed = max(0.5, float(chars_per_sec))
+    scroll_dur = steps / speed
+    cycle = hold_start_s + scroll_dur + hold_end_s
+    phase = max(0.0, float(now_ts)) % cycle
+    if phase < hold_start_s:
+        start_idx = 0
+    elif phase < hold_start_s + scroll_dur:
+        start_idx = min(steps, int((phase - hold_start_s) * speed))
+    else:
+        start_idx = steps
+
+    window = _clip_plain_cells(clean[start_idx:], w)
+    return window + " " * max(0, w - visual_cell_width(window))
 
 
 def _clip_pad(text: str, width: int, *, right: bool = False) -> str:
@@ -77,7 +135,7 @@ def _clip_pad(text: str, width: int, *, right: bool = False) -> str:
             clean = "…"
             vw = 1
         else:
-            clean = truncate_ansi_cells(clean, w - 1) + "…"
+            clean = _clip_plain_cells(clean, w - 1) + "…"
             vw = visual_cell_width(clean)
     pad = max(0, w - vw)
     return (" " * pad + clean) if right else (clean + " " * pad)
@@ -708,9 +766,15 @@ class RomGeniePanel:
         )
         body: list[str] = [_pad(badge, inner_w), ""]
 
+        def _fixed_audit_box(rows: list[str], *, active: bool) -> list[str]:
+            clipped = rows[:_AUDIT_BENTO_BODY_ROWS]
+            if len(clipped) < _AUDIT_BENTO_BODY_ROWS:
+                clipped.extend([""] * (_AUDIT_BENTO_BODY_ROWS - len(clipped)))
+            return _bento_box("検", "HOST AUDIT & API", clipped, box_w, active=active)
+
         if cheat is None:
             body.append(_pad(f"{muted}No Cheat Code selected.{ANSI_RESET}", inner_w))
-            return _bento_box("検", "HOST AUDIT & API", body, box_w, active=False)
+            return _fixed_audit_box(body, active=False)
 
         body.append(_pad(f"{ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  {cream}{cheat.name}{ANSI_RESET}", inner_w))
         sz = f" · ~{cheat.size_gb:.1f} GB" if cheat.size_gb > 0 else ""
@@ -787,7 +851,7 @@ class RomGeniePanel:
         else:
             body.append(_pad(f"{muted}(no app API/MCP declared){ANSI_RESET}", inner_w))
 
-        return _bento_box("検", "HOST AUDIT & API", body, box_w, active=any(a.has_warning for a in audits))
+        return _fixed_audit_box(body, active=any(a.has_warning for a in audits))
 
     def _catalog_bento(self, box_w: int, cart: CartridgeSpec | None, max_body_rows: int) -> list[str]:
         inner_w = max(24, int(box_w) - 4)
@@ -861,9 +925,10 @@ class RomGeniePanel:
 
         fixed_w = prefix_w + code_w + gap + grp_w + gap + (gap + vram_w + plc_w if plc_w else 0)
         rem_w = max(10, inner_w - fixed_w)
-        if rem_w >= 42:
-            model_w = min(26, max(14, (rem_w - gap) * 2 // 5))
-            name_w = max(16, rem_w - gap - model_w)
+        if rem_w >= 34:
+            # Keep NAME compact (cut-off names smoothly marquee-scroll) so MODEL moves left with generous width.
+            name_w = min(26, max(14, (rem_w - gap) * 2 // 5))
+            model_w = max(16, rem_w - gap - name_w)
         else:
             model_w = 0
             name_w = rem_w
@@ -895,6 +960,7 @@ class RomGeniePanel:
         elif self.catalog_index >= self.catalog_scroll + list_budget:
             self.catalog_scroll = self.catalog_index - list_budget + 1
 
+        now_ts = self._clock()
         active_code = cart.active_cheat_code
         if not filtered:
             body.append(_pad(f"  {muted}No Cheat Codes match '{self.search_query}' in {self.group_filter}{ANSI_RESET}", inner_w))
@@ -917,7 +983,7 @@ class RomGeniePanel:
                 code_col = f"{ANSI_BOLD}{blue}{_clip_pad(cheat.code, code_w)}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
                 grp_col = f"{muted}{_clip_pad(f'[{cheat.group}]', grp_w)}{ANSI_RESET}"
                 name_sgr = f"{ANSI_BOLD}{cream}" if selected else cream
-                name_col = f"{name_sgr}{_clip_pad(cheat.name, name_w)}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+                name_col = f"{name_sgr}{_marquee_pad(cheat.name, name_w, now_ts)}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
 
                 parts = [f"{ptr} {marks} ", code_col, " " * gap, grp_col, " " * gap, name_col]
                 if model_w:
@@ -960,7 +1026,7 @@ class RomGeniePanel:
         cheat = self._current_cheat(cart)
         ws_active = self.focused and self.focus_zone == "workshop"
 
-        from tanukura_tui.ui import get_bento_gap_cols, get_bento_gap_rows, get_bento_spacing
+        from tanukura_tui.ui import get_bento_gap_cols, get_bento_gap_rows
 
         side_audit = w >= LEGEND_MIN_SIDE_BY_SIDE_WIDTH and h >= 16
         audit_w_target = max(LEGEND_OUTER_WIDTH, 40)
@@ -1040,10 +1106,10 @@ class RomGeniePanel:
         audit_box = self._audit_bento(audit_w, cart, cheat) if side_audit else []
 
         top_push = 1 if h >= 6 else 0
-        gap = 1 if get_bento_spacing() in ("compact", "normal") else max(1, get_bento_gap_rows(h))
+        gap = get_bento_gap_rows(h)
         top_h = max(len(ws_box), len(audit_box)) if side_audit else len(ws_box)
         rem_h = max(8, h - top_push - top_h - gap - 2)
-        cat_box = self._catalog_bento(cat_w, cart, max_body_rows=min(18, rem_h))
+        cat_box = self._catalog_bento(cat_w, cart, max_body_rows=min(_CATALOG_MAX_BODY_ROWS, rem_h))
 
         total_rows = max(h, top_push + top_h + gap + len(cat_box))
         spacer = " " * w

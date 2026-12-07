@@ -907,3 +907,67 @@ def test_cross_bento_arrows_and_shift_tab_across_panels(tmp_path) -> None:
     assert emu._fields()[emu.cursor].kind == "action"
     assert emu.handle_key("shift-tab") == "nav"
     assert emu.cursor == 0
+
+
+def test_audit_bento_fixed_26_tall_double_catalog_height_and_name_marquee(tmp_path) -> None:
+    """HOST AUDIT & API stays exactly 26 lines tall, catalog honors bento spacing & 2x height, cut-off names scroll."""
+    from tanukura_tui.cartridge import builtin_easel_comfyui
+    from tanukura_tui.rom_genie_view import _marquee_pad
+    from tanukura_tui.ui import get_bento_spacing, set_bento_spacing, visual_cell_width
+
+    lib = CartridgeLibrary(tmp_path)
+    comfy = builtin_easel_comfyui()
+    lib.save(comfy)
+
+    now = [0.0]
+    panel = RomGeniePanel(library=lib, clock=lambda: now[0])
+    panel.selected_cart_id = comfy.cart_id
+
+    # 1. HOST AUDIT & API is always strictly 26 lines tall (both populated and empty)
+    audit_populated = panel._audit_bento(46, comfy, comfy.cheat_codes[0])
+    audit_empty = panel._audit_bento(46, comfy, None)
+    assert len(audit_populated) == 26
+    assert len(audit_empty) == 26
+
+    # 2. Catalog honors configured bento spacing and doubles its visible height on a tall viewport
+    prev_spacing = get_bento_spacing()
+    try:
+        set_bento_spacing("relaxed")
+        lines_tall = [_strip(ln) for ln in panel.render(150, 72)]
+        cat_top = next(i for i, ln in enumerate(lines_tall) if "CHEAT CODE CATALOG" in ln)
+        # top_push (1) + top_h (26) + relaxed v_gap (3) == 30
+        assert cat_top == 30
+        hdr_idx = next(i for i, ln in enumerate(lines_tall) if "CODE" in ln and "MODEL" in ln and "PLACEMENT" in ln)
+        # MODEL column sits left of center, with generous width compared to NAME
+        assert lines_tall[hdr_idx].index("MODEL") - lines_tall[hdr_idx].index("NAME") <= 28
+        # Tall catalog shows >=24 cheat rows (double the old ~12-row cap!)
+        data_rows = [ln for ln in lines_tall[hdr_idx + 2 :] if "[" in ln and "]" in ln and "-" in ln]
+        assert len(data_rows) >= 24
+    finally:
+        set_bento_spacing(prev_spacing)
+
+    # 3. Cut-off names marquee-scroll over time while preserving exact column cell width
+    long_name = "MiniMax-H3: Character & Product Swap Deluxe Edition"
+    short_name = "Anima T2I"
+    frame_start = _marquee_pad(long_name, 20, 0.0)
+    frame_mid = _marquee_pad(long_name, 20, 3.0)
+    frame_end = _marquee_pad(long_name, 20, 9.5)
+    assert visual_cell_width(frame_start) == 20
+    assert visual_cell_width(frame_mid) == 20
+    assert visual_cell_width(frame_end) == 20
+    assert frame_start == long_name[:20]
+    assert frame_mid != frame_start
+    assert frame_end.strip().endswith("Edition")
+    # Short names never scroll
+    assert _marquee_pad(short_name, 20, 0.0) == _marquee_pad(short_name, 20, 4.0)
+
+    # Live panel render advances scrolled name across clock ticks without shifting MODEL/PLACEMENT rails
+    now[0] = 0.0
+    r0 = [_strip(ln) for ln in panel.render(150, 68)]
+    now[0] = 4.0
+    r1 = [_strip(ln) for ln in panel.render(150, 68)]
+    h0 = next(i for i, ln in enumerate(r0) if "CODE" in ln and "MODEL" in ln)
+    rows0 = [ln for ln in r0[h0 + 2 :] if "[" in ln and "]" in ln and "5060 Ti" in ln]
+    rows1 = [ln for ln in r1[h0 + 2 :] if "[" in ln and "]" in ln and "5060 Ti" in ln]
+    assert rows0 != rows1  # cut-off names visibly scrolled
+    assert {ln.index("5060 Ti") for ln in rows0} == {ln.index("5060 Ti") for ln in rows1}
