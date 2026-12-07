@@ -32,8 +32,10 @@ from tanukura_tui.cartridge import (
 from tanukura_tui.engine import truncate_ansi_cells
 from tanukura_tui.rom_genie import (
     CheatCode,
+    GeneratedOutput,
     ModelDownloadJob,
     ModelPipelinePlan,
+    OutputViewerState,
     group_cheat_codes,
     search_cheat_codes,
 )
@@ -87,6 +89,7 @@ __all__ = [
     "render_console_deck",
     "render_console_menu",
     "render_model_download_bento",
+    "render_output_viewer_bento",
     "render_template_preview_bento",
 ]
 
@@ -117,6 +120,7 @@ class ConsoleDeckState:
         on_cheat_swap: Callable[[CartridgeSpec, CheatCode, ConsoleDeckState], None] | None = None,
         on_resolve_models: Callable[[CartridgeSpec, CheatCode], ModelPipelinePlan] | None = None,
         on_start_download: Callable[[CartridgeSpec, CheatCode, ModelDownloadJob], None] | None = None,
+        on_open_output_file: Callable[[str], None] | None = None,
     ) -> None:
         self.library = library if library is not None else CartridgeLibrary()
         self._clock = clock
@@ -126,6 +130,7 @@ class ConsoleDeckState:
         self._on_cheat_swap = on_cheat_swap
         self._on_resolve_models = on_resolve_models
         self._on_start_download = on_start_download
+        self._on_open_output_file = on_open_output_file
 
         self.inserted: CartridgeSpec | None = None
         self.inserted_at: float = 0.0
@@ -158,6 +163,9 @@ class ConsoleDeckState:
         # Live interactive manifest prompt & download workflow (shared across TTS and ROM GENIE tabs)
         self.download_job: ModelDownloadJob | None = None
         self._dismissed_manifest_key: tuple[str, str] | None = None
+
+        # Live interactive Generated Output Viewer & Gallery (auto-opens on ComfyUI generation!)
+        self.output_viewer: OutputViewerState = OutputViewerState()
 
     # -- backwards-compatible property alias (fixes prior status_note AttributeError!) --
     @property
@@ -286,6 +294,50 @@ class ConsoleDeckState:
         if k == "space":
             return " "
         return k
+
+    def show_generated_output(self, item: GeneratedOutput, *, open_viewer: bool = True) -> None:
+        """Record a newly generated image/artifact and pop up the interactive TUI Output Viewer."""
+        self.output_viewer.show_output(item, open_viewer=open_viewer)
+        if item.filename:
+            self.cheat_status = f"★ GENERATED {item.filename} · [M] mode · [O] open · [Esc] close"
+
+    def handle_output_viewer_key(self, key: str, data: str = "") -> str | None:
+        """Handle gallery & viewer hotkeys (`←/→`, `,/.`, `M` mode, `O` open OS, `Esc/X` close, `V` reopen)."""
+        k = self._norm_action_key(key, data)
+        if not self.output_viewer.visible:
+            if k == "v" and self.output_viewer.count() > 0:
+                self.output_viewer.open()
+                return "select"
+            return None
+
+        if k in ("escape", "esc", "x"):
+            self.output_viewer.close()
+            return "menu-back"
+        if k in ("left", ",", "<"):
+            if self.output_viewer.count() > 1:
+                self.output_viewer.step(-1)
+                return "nav"
+            return "noop"
+        if k in ("right", ".", ">"):
+            if self.output_viewer.count() > 1:
+                self.output_viewer.step(1)
+                return "nav"
+            return "noop"
+        if k == "m":
+            self.output_viewer.toggle_mode()
+            return "edit"
+        if k == "o":
+            cur = self.output_viewer.current()
+            if cur is not None and cur.file_path:
+                if self._on_open_output_file is not None:
+                    try:
+                        self._on_open_output_file(cur.file_path)
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.output_viewer.notice = f"Opened {cur.filename} in system viewer"
+                return "select"
+            return "noop"
+        return None
 
     def handle_download_key(self, key: str, data: str = "", *, allow_enter_confirm: bool = False) -> str | None:
         """Handle `[Y]` download, `[N/Esc]` skip/dismiss, `[P/Space]` pause/resume, `[R]` resume/retry, `[C]` cancel."""
@@ -580,6 +632,9 @@ class ConsoleDeckState:
             return "noop"
 
         if not self.cheat_search_active and not self.cheat_creating:
+            ov_act = self.handle_output_viewer_key(key, data)
+            if ov_act is not None:
+                return ov_act
             dl_act = self.handle_download_key(key, data, allow_enter_confirm=False)
             if dl_act is not None:
                 return dl_act
@@ -668,6 +723,9 @@ class ConsoleDeckState:
             return self._handle_cheats_key(key, data)
 
         k = (key or "").lower()
+        ov_act = self.handle_output_viewer_key(key, data)
+        if ov_act is not None:
+            return ov_act
         dl_act = self.handle_download_key(key, data, allow_enter_confirm=False)
         if dl_act is not None:
             return dl_act
@@ -1642,6 +1700,90 @@ def render_model_download_bento(
     return _bento_box("下", title, body, box_w, active=active or stage in ("confirm", "downloading", "paused", "verifying"))
 
 
+def render_output_viewer_bento(
+    viewer: OutputViewerState,
+    preview: BraillePreview | None,
+    box_w: int,
+    *,
+    active: bool = True,
+) -> list[str]:
+    """Render the interactive `映 GENERATED OUTPUT VIEWER` Bento with Truecolor/Braille toggle & gallery."""
+    inner_w = max(24, int(box_w) - 4)
+    theme = get_active_theme()
+    cream = fg_hex(theme.cream)
+    red = fg_hex(theme.primary)
+    blue = fg_hex(_CHEAT_BLUE_HEX)
+    muted = default_role_sgr("muted")
+    ok = default_role_sgr("ok")
+    warn = default_role_sgr("warn")
+
+    snap = viewer.snapshot()
+    cur: GeneratedOutput | None = snap["current"]
+    idx = int(snap["index"])
+    cnt = int(snap["count"])
+    mode = str(snap["render_mode"]).upper()
+    notice = str(snap["notice"] or "")
+
+    body: list[str] = []
+    if cur is None:
+        body.append(_pad(f"{muted}No generated outputs yet.{ANSI_RESET}", inner_w))
+        return _bento_box("映", "GENERATED OUTPUT VIEWER", body, box_w, active=active)
+
+    if preview is not None and preview.lines:
+        art_w = preview.cols
+        left_pad = " " * max(0, (inner_w - art_w) // 2)
+        for a_ln in preview.lines:
+            body.append(_pad(f"{left_pad}{a_ln}", inner_w))
+    else:
+        body.append(_pad(f"{warn}Preview image could not be decoded — press [O] to open {cur.filename}{ANSI_RESET}", inner_w))
+
+    body.append(_pad(f"{muted}{'─' * inner_w}{ANSI_RESET}", inner_w))
+
+    # Metadata header line: code, filename, resolution, seed, steps/cfg, elapsed
+    meta_bits: list[str] = []
+    if cur.width > 0 and cur.height > 0:
+        meta_bits.append(f"{cur.width}×{cur.height}")
+    if cur.seed >= 0:
+        meta_bits.append(f"seed {cur.seed}")
+    if cur.steps > 0:
+        cfg_part = f" · cfg {cur.cfg:g}" if cur.cfg > 0 else ""
+        meta_bits.append(f"{cur.steps} steps{cfg_part}")
+    if cur.elapsed_s > 0:
+        meta_bits.append(f"{cur.elapsed_s:.1f}s")
+    if cur.model_name:
+        meta_bits.append(cur.model_name)
+
+    code_prefix = f"{ANSI_BOLD}{blue}{cur.cheat_code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  " if cur.cheat_code else ""
+    meta_str = f"  {muted}{' · '.join(meta_bits)}{ANSI_RESET}" if meta_bits else ""
+    body.append(_pad(f"{code_prefix}{ANSI_BOLD}{cream}{cur.filename}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}{meta_str}", inner_w))
+
+    if cur.prompt:
+        p_txt = cur.prompt.strip().replace("\n", " ")
+        cap = max(20, inner_w - 8)
+        if len(p_txt) > cap:
+            p_txt = p_txt[: cap - 1] + "…"
+        body.append(_pad(f"{muted}PROMPT {cream}{p_txt}{ANSI_RESET}", inner_w))
+
+    if cur.file_path:
+        body.append(_pad(f"{muted}PATH   {cur.file_path}{ANSI_RESET}", inner_w))
+
+    body.append(_pad(f"{muted}{'─' * inner_w}{ANSI_RESET}", inner_w))
+    gal_ctrl = f"{cream}[← / →]{muted} GALLERY ({idx + 1}/{cnt})   ·   " if cnt > 1 else ""
+    mode_lbl = "TRUECOLOR ▀" if mode == "TRUECOLOR" else "BRAILLE 3-PT"
+    note_tail = f"   {ok}{notice}{ANSI_RESET}" if notice else ""
+    ctrl = (
+        f"{ANSI_BOLD}{red}▸{ANSI_RESET} {gal_ctrl}"
+        f"{ANSI_BOLD}{blue}[M]{ANSI_NORMAL_INTENSITY} {cream}{mode_lbl}{ANSI_RESET}   {muted}·   "
+        f"{ANSI_BOLD}{ok}[O]{ANSI_NORMAL_INTENSITY} {cream}OPEN FULL-RES{ANSI_RESET}   {muted}·   "
+        f"{cream}[Esc / X]{muted} CLOSE{ANSI_RESET}{note_tail}"
+    )
+    body.append(_pad(ctrl, inner_w))
+
+    gal_tag = f" ({idx + 1}/{cnt})" if cnt > 1 else ""
+    title = f"GENERATED OUTPUT VIEWER{gal_tag} · {mode_lbl}"
+    return _bento_box("映", title, body, box_w, active=active)
+
+
 def render_template_preview_bento(
     cheat: CheatCode,
     preview: BraillePreview,
@@ -1704,10 +1846,12 @@ class TtsPanel:
         deck: ConsoleDeckState | None = None,
         *,
         preview_provider: Callable[[CartridgeSpec, CheatCode, int, int], BraillePreview | None] | None = None,
+        output_preview_provider: Callable[[GeneratedOutput, int, int, str], BraillePreview | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.deck = deck if deck is not None else ConsoleDeckState(clock=clock)
         self._preview_provider = preview_provider
+        self._output_preview_provider = output_preview_provider
         self._clock = clock
 
     @property
@@ -1768,9 +1912,25 @@ class TtsPanel:
             dl_box = render_model_download_bento(self.deck.download_job, cheat_w, active=self.deck.focused)
         dl_reserve = (len(dl_box) + gap) if dl_box else 0
 
+        # Interactive Generated Output Viewer Bento (auto-opens when ComfyUI generates an image!)
+        viewer_box: list[str] = []
+        if self.deck.output_viewer.visible and self.deck.output_viewer.current() is not None:
+            cur_out = self.deck.output_viewer.current()
+            out_prev: BraillePreview | None = None
+            if cur_out is not None and self._output_preview_provider is not None:
+                v_cols = min(88, max(36, cheat_w - 6))
+                v_rows = 28
+                try:
+                    out_prev = self._output_preview_provider(cur_out, v_cols, v_rows, self.deck.output_viewer.render_mode)
+                except Exception:  # noqa: BLE001
+                    out_prev = None
+            viewer_box = render_output_viewer_bento(self.deck.output_viewer, out_prev, cheat_w, active=self.deck.focused)
+        viewer_reserve = (len(viewer_box) + gap) if viewer_box else 0
+        mid_reserve = dl_reserve + viewer_reserve
+
         # Resolve optional 3-point triangulated Braille preview for the highlighted/active Cheat Code
         preview_box: list[str] = []
-        if self._preview_provider is not None and self.deck.inserted is not None:
+        if not viewer_box and self._preview_provider is not None and self.deck.inserted is not None:
             spec = self.deck.inserted
             filtered = self.deck.filtered_cheats()
             if self.deck.focus_zone == "cheats" and 0 <= self.deck.cheat_index < len(filtered):
@@ -1788,10 +1948,10 @@ class TtsPanel:
                     preview_box = render_template_preview_bento(preview_cheat, prev, cheat_w)
 
         preview_reserve = (len(preview_box) + gap) if preview_box else 0
-        remaining_h = max(10, h - top_push - top_block_h - dl_reserve - gap - 2) if preview_box else max(8, h - top_push - top_block_h - dl_reserve - gap - 2)
-        cheat_box = render_cheat_browser(self.deck, cheat_w, max_body_rows=min(12 if preview_box else 18, remaining_h))
+        remaining_h = max(10, h - top_push - top_block_h - mid_reserve - gap - 2) if preview_box else max(8, h - top_push - top_block_h - mid_reserve - gap - 2)
+        cheat_box = render_cheat_browser(self.deck, cheat_w, max_body_rows=min(12 if (preview_box or viewer_box) else 18, remaining_h))
 
-        total_rows = max(h, top_push + top_block_h + dl_reserve + gap + len(cheat_box) + preview_reserve)
+        total_rows = max(h, top_push + top_block_h + mid_reserve + gap + len(cheat_box) + preview_reserve)
         spacer = " " * w
         left_margin = " " * pad_left
         mid_gap = " " * gap_cols
@@ -1824,8 +1984,16 @@ class TtsPanel:
                     lines[dl_y0 + i] = _pad(f"{left_margin}{dl_line}", w)
             protected.append((pad_left, dl_y0, cheat_w, len(dl_box)))
 
+        # Paint interactive Generated Output Viewer Bento directly beneath Console / Download Bento
+        if viewer_box:
+            v_y0 = top_push + top_block_h + dl_reserve + gap
+            for i, v_line in enumerate(viewer_box):
+                if v_y0 + i < len(lines):
+                    lines[v_y0 + i] = _pad(f"{left_margin}{v_line}", w)
+            protected.append((pad_left, v_y0, cheat_w, len(viewer_box)))
+
         # Paint ROM GENIE · CHEAT CODES Bento
-        cheat_y0 = top_push + top_block_h + dl_reserve + gap
+        cheat_y0 = top_push + top_block_h + mid_reserve + gap
         for i, c_line in enumerate(cheat_box):
             if cheat_y0 + i < len(lines):
                 lines[cheat_y0 + i] = _pad(f"{left_margin}{c_line}", w)

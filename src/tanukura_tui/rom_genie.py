@@ -60,11 +60,13 @@ __all__ = [
     "CheatCode",
     "CheatComputePlacement",
     "CheatModelDep",
+    "GeneratedOutput",
     "HostModelAudit",
     "ModelDownloadJob",
     "ModelFileProgress",
     "ModelPipelinePlan",
     "ModelResolutionItem",
+    "OutputViewerState",
     "builtin_comfyui_cheat_codes",
     "builtin_dsf_v41_gb10_cheat_codes",
     "builtin_forma_cheat_codes",
@@ -852,6 +854,102 @@ class ModelDownloadJob:
             "verify_done": v_done,
             "verify_total": v_tot,
         }
+
+
+@dataclass(frozen=True)
+class GeneratedOutput:
+    """One generated image / media artifact produced by a ComfyUI ROM Genie Cheat Code."""
+
+    file_path: str
+    cheat_code: str = ""
+    cheat_name: str = ""
+    prompt: str = ""
+    negative_prompt: str = ""
+    seed: int = -1
+    width: int = 0
+    height: int = 0
+    steps: int = 0
+    cfg: float = 0.0
+    elapsed_s: float = 0.0
+    model_name: str = ""
+    created_at: str = ""
+
+    @property
+    def filename(self) -> str:
+        return Path(self.file_path).name if self.file_path else ""
+
+
+class OutputViewerState:
+    """Thread-safe interactive TUI Output Viewer & Gallery shared across `TTS` and `ROM GENIE` tabs."""
+
+    def __init__(self, max_items: int = 32) -> None:
+        self._lock = threading.Lock()
+        self._max_items = max(4, int(max_items))
+        self.outputs: list[GeneratedOutput] = []
+        self.index: int = 0
+        self.visible: bool = False
+        self.render_mode: str = "truecolor"  # "truecolor" (24-bit half-block) | "braille" (3-pt triad)
+        self.notice: str = ""
+
+    def show_output(self, item: GeneratedOutput, *, open_viewer: bool = True) -> None:
+        """Push a newly generated output to the front of the gallery and optionally pop up the viewer."""
+        with self._lock:
+            norm = str(item.file_path or "").strip()
+            self.outputs = [o for o in self.outputs if o.file_path != norm]
+            self.outputs.insert(0, item)
+            if len(self.outputs) > self._max_items:
+                self.outputs = self.outputs[: self._max_items]
+            self.index = 0
+            if open_viewer:
+                self.visible = True
+            self.notice = f"★ Generated {item.filename}" if item.filename else ""
+
+    def current(self) -> GeneratedOutput | None:
+        with self._lock:
+            if not self.outputs:
+                return None
+            self.index = max(0, min(self.index, len(self.outputs) - 1))
+            return self.outputs[self.index]
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self.outputs)
+
+    def step(self, delta: int) -> GeneratedOutput | None:
+        with self._lock:
+            if not self.outputs:
+                return None
+            self.index = (self.index + delta) % len(self.outputs)
+            return self.outputs[self.index]
+
+    def toggle_mode(self) -> str:
+        with self._lock:
+            self.render_mode = "braille" if self.render_mode == "truecolor" else "truecolor"
+            self.notice = f"Viewer mode: {self.render_mode.upper()}"
+            return self.render_mode
+
+    def open(self) -> bool:
+        with self._lock:
+            if not self.outputs:
+                return False
+            self.visible = True
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            self.visible = False
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            cur = self.outputs[self.index] if (0 <= self.index < len(self.outputs)) else None
+            return {
+                "visible": self.visible,
+                "current": cur,
+                "index": self.index,
+                "count": len(self.outputs),
+                "render_mode": self.render_mode,
+                "notice": self.notice,
+            }
 
 
 @dataclass(frozen=True)

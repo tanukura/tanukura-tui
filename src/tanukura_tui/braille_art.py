@@ -18,6 +18,7 @@ from tanukura_tui.ui import ANSI_RESET
 __all__ = [
     "BraillePreview",
     "dominant_prominent_color",
+    "render_halfblock_image",
     "render_triangulated_braille",
     "rgb_to_hex",
     "triangulate_color_points",
@@ -284,6 +285,91 @@ def render_triangulated_braille(
             chunks.append(ch)
         if last_tier != -1:
             chunks.append(ANSI_RESET)
+        out_lines.append("".join(chunks))
+
+    return BraillePreview(
+        lines=tuple(out_lines),
+        prominent_rgb=prominent,
+        triad_rgb=triad,
+        cols=c,
+        rows=r,
+        source_path=source_path,
+    )
+
+
+def render_halfblock_image(
+    rgb_bytes: bytes | Sequence[int],
+    src_w: int,
+    src_h: int,
+    *,
+    cols: int = 84,
+    rows: int = 28,
+    source_path: str = "",
+) -> BraillePreview:
+    """Render an RGB image using 24-bit Truecolor half-blocks (`▀`: fg=top pixel, bg=bottom pixel).
+
+    Packs 2 vertical pixels per terminal cell (crisp `cols × (rows * 2)` RGB image) with zero
+    external dependencies and native compatibility across Windows Terminal / modern ANSI terminals.
+    """
+    sw = max(1, int(src_w))
+    sh = max(1, int(src_h))
+    max_c = max(4, int(cols))
+    max_r = max(2, int(rows))
+
+    # Preserve source aspect ratio cleanly (each cell is ~1 col wide × 2 pixel rows tall)
+    target_w = max_c
+    target_h_px = max(2, int(round((sh / sw) * target_w)))
+    if target_h_px > max_r * 2:
+        target_h_px = max_r * 2
+        target_w = max(4, min(max_c, int(round((sw / sh) * target_h_px))))
+    if target_h_px % 2 == 1:
+        target_h_px = max(2, target_h_px - 1)
+    c = target_w
+    r = max(1, target_h_px // 2)
+    ph = r * 2
+
+    prominent = dominant_prominent_color(rgb_bytes, sw, sh)
+    triad = triangulate_color_points(*prominent)
+
+    # Area-average RGB pixels into a `ph × c` grid
+    grid: list[list[tuple[int, int, int]]] = []
+    for dy in range(ph):
+        y0 = int(dy * sh / ph)
+        y1 = min(sh, max(y0 + 1, int((dy + 1) * sh / ph)))
+        row_px: list[tuple[int, int, int]] = []
+        for dx in range(c):
+            x0 = int(dx * sw / c)
+            x1 = min(sw, max(x0 + 1, int((dx + 1) * sw / c)))
+            sr = sg = sb = cnt = 0
+            for sy in range(y0, y1):
+                off = sy * sw * 3
+                for sx in range(x0, x1):
+                    p = off + sx * 3
+                    sr += rgb_bytes[p]
+                    sg += rgb_bytes[p + 1]
+                    sb += rgb_bytes[p + 2]
+                    cnt += 1
+            if cnt:
+                row_px.append((sr // cnt, sg // cnt, sb // cnt))
+            else:
+                row_px.append((0, 0, 0))
+        grid.append(row_px)
+
+    out_lines: list[str] = []
+    for cy in range(r):
+        top_row = grid[cy * 2]
+        bot_row = grid[cy * 2 + 1]
+        chunks: list[str] = []
+        last_pair: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
+        for cx in range(c):
+            tr = top_row[cx]
+            br = bot_row[cx]
+            pair = (tr, br)
+            if pair != last_pair:
+                chunks.append(f"\x1b[38;2;{tr[0]};{tr[1]};{tr[2]};48;2;{br[0]};{br[1]};{br[2]}m")
+                last_pair = pair
+            chunks.append("▀")
+        chunks.append(ANSI_RESET)
         out_lines.append("".join(chunks))
 
     return BraillePreview(

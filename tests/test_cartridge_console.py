@@ -1382,3 +1382,96 @@ def test_rom_load_prompts_missing_manifest_and_interactive_download_controls(tmp
     assert deck.handle_key("char", "x") == "download-dismiss"
     assert deck.download_job is None
 
+
+def test_generated_output_viewer_truecolor_braille_gallery_and_controls(tmp_path) -> None:
+    """Generated ComfyUI outputs auto-open in the TUI Viewer across TTS & ROM GENIE with Truecolor/Braille & gallery."""
+    from tanukura_tui.braille_art import render_halfblock_image, render_triangulated_braille
+    from tanukura_tui.cartridge import builtin_easel_comfyui
+    from tanukura_tui.rom_genie import GeneratedOutput
+    from tanukura_tui.ui import visual_cell_width
+
+    # Synthesize a crisp 32x16 RGB image buffer
+    w_px, h_px = 32, 16
+    buf = bytearray()
+    for y in range(h_px):
+        for x in range(w_px):
+            buf.extend((int(30 + 6 * x), int(80 + 8 * y), 210))
+
+    hb = render_halfblock_image(bytes(buf), w_px, h_px, cols=32, rows=8)
+    assert hb.cols == 32 and hb.rows == 8
+    assert all(visual_cell_width(ln) == 32 for ln in hb.lines)
+    assert any("▀" in ln for ln in hb.lines)
+    assert any("\x1b[38;2;" in ln and ";48;2;" in ln for ln in hb.lines)
+
+    lib = CartridgeLibrary(tmp_path)
+    comfy = builtin_easel_comfyui()
+    lib.save(comfy)
+
+    opened_files: list[str] = []
+    deck = ConsoleDeckState(library=lib, on_open_output_file=opened_files.append)
+    deck.focused = True
+    deck.insert(comfy)
+
+    def _out_provider(item: GeneratedOutput, cols: int, rows: int, mode: str):
+        if mode == "braille":
+            return render_triangulated_braille(bytes(buf), w_px, h_px, cols=min(cols, 32), rows=min(rows, 8), source_path=item.file_path)
+        return render_halfblock_image(bytes(buf), w_px, h_px, cols=min(cols, 32), rows=min(rows, 8), source_path=item.file_path)
+
+    out1 = GeneratedOutput(
+        file_path=str(tmp_path / "Anima_00001.png"),
+        cheat_code="1991-001E",
+        cheat_name="Anima: Anime Text to Image",
+        prompt="cyberpunk tanuki samurai under neon rain",
+        seed=424242,
+        width=1024,
+        height=1024,
+        steps=30,
+        cfg=4.0,
+        elapsed_s=9.4,
+        model_name="Anima Preview 3",
+    )
+    out2 = GeneratedOutput(
+        file_path=str(tmp_path / "Anima_00002.png"),
+        cheat_code="1991-001E",
+        cheat_name="Anima: Anime Text to Image",
+        prompt="shrine lantern moonlit sakura garden",
+        seed=999999,
+        width=1024,
+        height=1024,
+        steps=30,
+        cfg=4.0,
+        elapsed_s=8.8,
+        model_name="Anima Preview 3",
+    )
+
+    deck.show_generated_output(out1)
+    deck.show_generated_output(out2)
+    assert deck.output_viewer.visible is True
+    assert deck.output_viewer.current() == out2
+
+    tts = TtsPanel(deck, output_preview_provider=_out_provider)
+    tts_plain = "\n".join(_strip(ln) for ln in tts.render(130, 56))
+    assert "GENERATED OUTPUT VIEWER (1/2) · TRUECOLOR ▀" in tts_plain
+    assert "Anima_00002.png" in tts_plain
+    assert "seed 999999" in tts_plain
+    assert "▀" in tts_plain
+
+    # Toggle to BRAILLE mode with [M]
+    assert deck.handle_key("char", "m") == "edit"
+    rg = RomGeniePanel(deck, library=lib, output_preview_provider=_out_provider)
+    rg.selected_cart_id = comfy.cart_id
+    rg_plain = "\n".join(_strip(ln) for ln in rg.render(140, 62))
+    assert "GENERATED OUTPUT VIEWER (1/2) · BRAILLE 3-PT" in rg_plain
+    assert any(0x2800 <= ord(ch) <= 0x28FF for ch in rg_plain)
+
+    # Cycle gallery with Right arrow -> out1, open full-res with [O], close with [Esc], reopen with [V]
+    assert deck.handle_key("right") == "nav"
+    assert deck.output_viewer.current() == out1
+    assert deck.handle_key("char", "o") == "select"
+    assert opened_files == [out1.file_path]
+    assert deck.handle_key("escape") == "menu-back"
+    assert deck.output_viewer.visible is False
+    assert deck.handle_key("char", "v") == "select"
+    assert deck.output_viewer.visible is True
+
+

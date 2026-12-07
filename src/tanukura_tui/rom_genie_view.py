@@ -36,6 +36,7 @@ from tanukura_tui.console_deck import (
     _bento_box,
     _pad,
     render_model_download_bento,
+    render_output_viewer_bento,
     render_template_preview_bento,
 )
 from tanukura_tui.rom_genie import (
@@ -50,6 +51,7 @@ from tanukura_tui.rom_genie import (
     SPARK_ATTENTIONS,
     CheatCode,
     CheatModelDep,
+    GeneratedOutput,
     HostModelAudit,
     ModelDownloadJob,
     ModelPipelinePlan,
@@ -176,6 +178,7 @@ class RomGeniePanel:
         on_resolve_models: Callable[[CartridgeSpec, CheatCode], ModelPipelinePlan] | None = None,
         on_download_models: Callable[[CartridgeSpec, CheatCode, ModelPipelinePlan], str | ModelPipelinePlan | None] | None = None,
         preview_provider: Callable[[CartridgeSpec, CheatCode, int, int], BraillePreview | None] | None = None,
+        output_preview_provider: Callable[[GeneratedOutput, int, int, str], BraillePreview | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.deck = deck
@@ -191,6 +194,7 @@ class RomGeniePanel:
         self._on_resolve_models = on_resolve_models
         self._on_download_models = on_download_models
         self._preview_provider = preview_provider
+        self._output_preview_provider = output_preview_provider
         self._clock = clock
 
         self.focused: bool = False
@@ -937,6 +941,12 @@ class RomGeniePanel:
                 return "menu-back"
             return "noop"
 
+        # Shared interactive Output Viewer & Gallery controls
+        if not self.creating and not self.search_active and self.deck is not None:
+            ov_act = self.deck.handle_output_viewer_key(key, data)
+            if ov_act is not None:
+                return ov_act
+
         # Shared interactive Download Workflow controls (Confirm / Pause / Resume / Cancel / Retry / Dismiss)
         if not self.creating and not self.search_active and self.deck is not None and self.deck.download_job is not None:
             dl_act = self.deck.handle_download_key(key, data, allow_enter_confirm=False)
@@ -1582,9 +1592,24 @@ class RomGeniePanel:
             dl_box = render_model_download_bento(self.deck.download_job, preview_w, active=self.focused)
         dl_block_h = (len(dl_box) + gap) if dl_box else 0
 
+        # Shared interactive Generated Output Viewer Bento (auto-opens on ComfyUI generation!)
+        viewer_box: list[str] = []
+        if self.deck is not None and self.deck.output_viewer.visible and self.deck.output_viewer.current() is not None:
+            cur_out = self.deck.output_viewer.current()
+            out_prev: BraillePreview | None = None
+            if cur_out is not None and self._output_preview_provider is not None:
+                v_cols = min(88, max(36, preview_w - 6))
+                v_rows = 28
+                try:
+                    out_prev = self._output_preview_provider(cur_out, v_cols, v_rows, self.deck.output_viewer.render_mode)
+                except Exception:  # noqa: BLE001
+                    out_prev = None
+            viewer_box = render_output_viewer_bento(self.deck.output_viewer, out_prev, preview_w, active=self.focused)
+        viewer_block_h = (len(viewer_box) + gap) if viewer_box else 0
+
         # Optional 3-point triangulated Braille preview directly underneath ROM GENIE when available
         preview_box: list[str] = []
-        if self._preview_provider is not None and cart is not None:
+        if not viewer_box and self._preview_provider is not None and cart is not None:
             preview_cheat = cheat
             if self.focus_zone == "catalog":
                 f_items = self.filtered_cheats(cart)
@@ -1601,7 +1626,7 @@ class RomGeniePanel:
                     preview_box = render_template_preview_bento(preview_cheat, prev, preview_w)
 
         preview_block_h = (len(preview_box) + gap) if preview_box else 0
-        mid_block_h = dl_block_h + preview_block_h
+        mid_block_h = dl_block_h + viewer_block_h + preview_block_h
         rem_h = max(14, h - top_push - top_h - gap - mid_block_h - 2) if mid_block_h else max(8, h - top_push - top_h - gap - 2)
         cat_box = self._catalog_bento(cat_w, cart, max_body_rows=min(_CATALOG_MAX_BODY_ROWS, rem_h))
 
@@ -1633,9 +1658,17 @@ class RomGeniePanel:
                     lines[dl_y0 + i] = _pad(f"{dl_margin}{d_ln}", w)
             protected.append((preview_pad_left, dl_y0, preview_w, len(dl_box)))
 
+        if viewer_box:
+            v_margin = " " * preview_pad_left
+            v_y0 = top_push + top_h + gap + dl_block_h
+            for i, v_ln in enumerate(viewer_box):
+                if v_y0 + i < len(lines):
+                    lines[v_y0 + i] = _pad(f"{v_margin}{v_ln}", w)
+            protected.append((preview_pad_left, v_y0, preview_w, len(viewer_box)))
+
         if preview_box:
             prev_margin = " " * preview_pad_left
-            prev_y0 = top_push + top_h + gap + dl_block_h
+            prev_y0 = top_push + top_h + gap + dl_block_h + viewer_block_h
             for i, p_ln in enumerate(preview_box):
                 if prev_y0 + i < len(lines):
                     lines[prev_y0 + i] = _pad(f"{prev_margin}{p_ln}", w)
