@@ -1116,3 +1116,106 @@ def test_tui_config_reset_cart_avg_button_and_all_time_cart_avg_display() -> Non
     assert "cart avg" in tensor_txt
     assert "all-time 42t" in tensor_txt
     assert "260.0 t/s" in tensor_txt
+
+
+def test_rom_genie_llm_templater_params_multi_model_clone_and_bounded_scroll(tmp_path) -> None:
+    """ROM Genie exposes full LLM model params, multi-model host placement, cheat cloning, and bounded 26-row scroll."""
+    from tanukura_tui.cartridge import builtin_dsf_v41_gb10
+    from tanukura_tui.ui import get_bento_spacing, set_bento_spacing
+
+    lib = CartridgeLibrary(tmp_path)
+    dsf = builtin_dsf_v41_gb10()
+    lib.save(dsf)
+
+    catalog_models = ["DeepSeek-V4.1-Flash-1017", "prism-ml/bonsai-27b", "qwen3.5-9b"]
+    rg = RomGeniePanel(library=lib, models=catalog_models)
+    rg.selected_cart_id = dsf.cart_id
+    rg.focused = True
+    rg.focus_zone = "workshop"
+
+    # 1. All LLM inference & placement fields are available on DSF-V4.1-1017 x2 (GB10)
+    field_keys = [f.key for f in rg._fields()]
+    for required in (
+        "placement",
+        "primary_model",
+        "primary_host",
+        "secondary_model",
+        "enable_thinking",
+        "reasoning_effort",
+        "context_length",
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "eval_batch_size",
+        "concurrency",
+        "structured_output",
+        "apply",
+        "clone_cheat",
+        "new_cheat",
+    ):
+        assert required in field_keys, f"missing workshop field {required!r}"
+
+    # 2. Clone `1017-F457` into a custom Cheat Code and edit params without touching `1017-F457`
+    clone_idx = field_keys.index("clone_cheat")
+    rg.cursor = clone_idx
+    assert rg.handle_key("enter") == "edit"
+    assert rg.creating is True and rg.creating_mode == "clone"
+    rg.draft_name = "DSF Custom Hybrid 64k"
+    assert rg.handle_key("enter") == "cheat-created"
+
+    reloaded = CartridgeLibrary(tmp_path).get(dsf.cart_id)
+    assert reloaded is not None
+    orig = reloaded.cheat_by_code("1017-F457")
+    custom = reloaded.cheat_by_code(rg.selected_cheat_code)
+    assert orig is not None and custom is not None and custom.code != orig.code
+    assert custom.name == "DSF Custom Hybrid 64k"
+    assert custom.setting("enable_thinking") == "false"
+    assert custom.setting("eval_batch_size") == "2048"
+
+    # Edit thinking, eval_batch_size, context_length, and assign a secondary model on local 5060 Ti
+    def _edit_key(key: str, direction: str = "right") -> None:
+        flds = rg._fields()
+        rg.cursor = next(i for i, f in enumerate(flds) if f.key == key)
+        assert rg.handle_key(direction) == "edit"
+
+    _edit_key("enable_thinking")  # false -> true
+    _edit_key("eval_batch_size")  # 2048 -> 4096
+    _edit_key("context_length", "left")  # 131072 -> 65536
+    _edit_key("secondary_model")  # (none) -> DeepSeek... -> next
+    _edit_key("secondary_model")  # -> prism-ml/bonsai-27b (or next catalog model)
+
+    saved = CartridgeLibrary(tmp_path).get(dsf.cart_id)
+    assert saved is not None
+    saved_custom = saved.cheat_by_code(custom.code)
+    saved_orig = saved.cheat_by_code("1017-F457")
+    assert saved_custom is not None and saved_orig is not None
+    assert saved_custom.setting("enable_thinking") == "true"
+    assert saved_custom.setting("eval_batch_size") == "4096"
+    assert saved_custom.setting("context_length") == "65536"
+    assert saved_custom.setting("secondary_model") != ""
+    assert saved_custom.setting("secondary_host") == "spire-gpu"
+    assert saved_custom.placement.mode == "hybrid-5060ti-sparks"
+    # Original `1017-F457` remains untouched!
+    assert saved_orig.setting("enable_thinking") == "false"
+    assert saved_orig.setting("eval_batch_size") == "2048"
+    assert saved_orig.setting("context_length") == "131072"
+
+    # 3. Workshop stays strictly bounded at 26 outer rows (preserving cat_top == 30) and scrolls cleanly!
+    prev_spacing = get_bento_spacing()
+    try:
+        set_bento_spacing("relaxed")
+        rg.cursor = 0
+        lines_top = [_strip(ln) for ln in rg.render(180, 72)]
+        cat_top = next(i for i, ln in enumerate(lines_top) if "CHEAT CODE CATALOG" in ln)
+        assert cat_top == 30
+        assert rg.workshop_scroll == 0
+        # Move cursor to the very last action button -> viewport scrolls smoothly without growing top_h!
+        rg.cursor = len(rg._fields()) - 1
+        lines_bot = [_strip(ln) for ln in rg.render(180, 72)]
+        cat_top_bot = next(i for i, ln in enumerate(lines_bot) if "CHEAT CODE CATALOG" in ln)
+        assert cat_top_bot == 30
+        assert rg.workshop_scroll > 0
+        assert any("AUDIT VRAM HOSTS" in ln for ln in lines_bot[:30])
+        assert any("PARAMS" in ln for ln in lines_bot[:30])
+    finally:
+        set_bento_spacing(prev_spacing)

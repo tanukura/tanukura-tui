@@ -43,6 +43,14 @@ __all__ = [
     "COMPUTE_PLACEMENT_LABELS",
     "HOST_DISPLAY_NAMES",
     "ICONIC_GENIE_HALF_WORDS",
+    "LLM_CONCURRENCY_PRESETS",
+    "LLM_CONTEXT_PRESETS",
+    "LLM_EVAL_BATCH_PRESETS",
+    "LLM_HOST_ENDPOINTS",
+    "LLM_MAX_TOKENS_PRESETS",
+    "LLM_REASONING_EFFORT_PRESETS",
+    "LLM_TEMPERATURE_PRESETS",
+    "LLM_TOP_P_PRESETS",
     "MODEL_DISPLAY_ALIASES",
     "SPARK_ATTENTIONS",
     "VRAM_HOSTS",
@@ -62,6 +70,7 @@ __all__ = [
     "forma_local_agent_interface",
     "generate_cheat_hex_code",
     "group_cheat_codes",
+    "llm_agent_interface_for_placement",
     "model_display_alias",
     "normalize_cheat_hex_code",
     "parse_comfyui_workflow_json",
@@ -139,6 +148,20 @@ HOST_DISPLAY_NAMES: dict[str, str] = {
 }
 
 SPARK_ATTENTIONS: tuple[str, ...] = ("sage", "sdpa", "ck")
+
+LLM_CONTEXT_PRESETS: tuple[str, ...] = ("8192", "16384", "32768", "65536", "131072", "262144")
+LLM_MAX_TOKENS_PRESETS: tuple[str, ...] = ("auto", "1024", "2048", "4096", "8192", "16384", "32768")
+LLM_TEMPERATURE_PRESETS: tuple[str, ...] = ("auto", "0.0", "0.2", "0.4", "0.6", "0.7", "0.8", "1.0")
+LLM_TOP_P_PRESETS: tuple[str, ...] = ("auto", "0.8", "0.9", "0.95", "1.0")
+LLM_EVAL_BATCH_PRESETS: tuple[str, ...] = ("auto", "256", "512", "1024", "2048", "4096", "8192")
+LLM_CONCURRENCY_PRESETS: tuple[str, ...] = ("1", "2", "4", "6", "8")
+LLM_REASONING_EFFORT_PRESETS: tuple[str, ...] = ("auto", "none", "minimal", "low", "medium", "high")
+LLM_HOST_ENDPOINTS: dict[str, str] = {
+    "spire-gpu": "http://127.0.0.1:1234/v1",
+    "spark-a": "http://192.168.1.149:8888/v1",
+    "spark-b": "http://192.168.1.119:8888/v1",
+    "spark-tp2": "http://192.168.1.149:8888/v1",
+}
 
 _HEX_CODE_RE = re.compile(r"^[0-9A-F]{4}-[0-9A-F]{4}$")
 _MD_MODEL_LINK_RE = re.compile(
@@ -580,6 +603,29 @@ def sparks_tp2_agent_interface() -> CheatAgentInterface:
     )
 
 
+def llm_agent_interface_for_placement(placement: CheatComputePlacement | None = None) -> CheatAgentInterface:
+    """OpenAI-compatible endpoint contract tailored to an LLM Cheat Code's VRAM placement."""
+    mode = placement.mode if placement is not None else "local-5060ti"
+    if mode == "hybrid-5060ti-sparks":
+        return samurai_bridge_agent_interface()
+    if mode == "sparks-tp":
+        return sparks_tp2_agent_interface()
+    if mode == "spark-b":
+        api_base = LLM_HOST_ENDPOINTS["spark-b"]
+    elif mode in ("spark-a", "sparks-split"):
+        api_base = LLM_HOST_ENDPOINTS["spark-a"]
+    else:
+        api_base = LLM_HOST_ENDPOINTS["spire-gpu"]
+    return CheatAgentInterface(
+        protocol="openai-http",
+        scope="local-lan",
+        api_base=api_base,
+        endpoints=("POST /v1/chat/completions", "GET /v1/models"),
+        auth_mode="none-local",
+        callers="host-pc,code-puppy,local-agents",
+    )
+
+
 @dataclass(frozen=True)
 class CheatCode:
     """One ROM Genie template ("Cheat Code") bound to a Cartridge."""
@@ -632,6 +678,63 @@ class CheatCode:
     def settings_dict(self) -> dict[str, str]:
         return dict(self.settings)
 
+    def setting(self, key: str, default: str = "") -> str:
+        """Return the string value for `key` in `self.settings`, or `default` when absent."""
+        want = str(key or "").strip()
+        for k, v in self.settings:
+            if k == want:
+                return v
+        return default
+
+    def with_setting(self, key: str, value: str | None) -> CheatCode:
+        """Return a new `CheatCode` with `key` updated (or removed when `value` is `None` or empty)."""
+        return self.with_settings({key: value})
+
+    def with_settings(self, updates: Mapping[str, str | None]) -> CheatCode:
+        """Return a new `CheatCode` with multiple settings updated/removed in deterministic order."""
+        cur = dict(self.settings)
+        for raw_k, raw_v in updates.items():
+            k = str(raw_k or "").strip()
+            if not k:
+                continue
+            if raw_v is None or str(raw_v).strip() == "":
+                cur.pop(k, None)
+            else:
+                cur[k] = str(raw_v).strip()
+        return replace(self, settings=tuple(cur.items()))
+
+    def llm_params_summary(self) -> str:
+        """Concise one-line summary of active LLM inference settings on this Cheat Code."""
+        s = self.settings_dict()
+        parts: list[str] = []
+        raw_think = s.get("enable_thinking")
+        if raw_think is not None:
+            on = raw_think.strip().lower() in ("1", "true", "yes", "on")
+            parts.append(f"think:{'ON' if on else 'OFF'}")
+        effort = s.get("reasoning_effort", "").strip().lower()
+        if effort and effort != "auto":
+            parts.append(f"effort:{effort}")
+        ctx = s.get("context_length", "").strip()
+        if ctx.isdigit():
+            ctx_i = int(ctx)
+            parts.append(f"ctx:{ctx_i // 1024}k" if ctx_i >= 1024 else f"ctx:{ctx_i}")
+        max_tok = s.get("max_tokens", "").strip()
+        if max_tok and max_tok != "auto":
+            parts.append(f"max:{max_tok}")
+        temp = s.get("temperature", "").strip()
+        if temp and temp != "auto":
+            parts.append(f"temp:{temp}")
+        top_p = s.get("top_p", "").strip()
+        if top_p and top_p != "auto":
+            parts.append(f"top_p:{top_p}")
+        batch = s.get("eval_batch_size", "").strip()
+        if batch and batch != "auto":
+            parts.append(f"batch:{batch}")
+        par = s.get("concurrency", "").strip()
+        if par:
+            parts.append(f"par:{par}")
+        return " · ".join(parts)
+
     @property
     def required_model_paths(self) -> tuple[str, ...]:
         return tuple(m.rel_path for m in self.models if m.rel_path)
@@ -639,6 +742,9 @@ class CheatCode:
     @property
     def primary_model_name(self) -> str:
         """Short filename of the primary model dependency, or empty string when none."""
+        override = self.setting("primary_model")
+        if override:
+            return override
         if not self.models:
             return ""
         raw = self.models[0].name.strip()
@@ -655,6 +761,8 @@ class CheatCode:
         iface = self.agent_interface
         if iface.protocol == "comfyui-http+mcp":
             iface = comfyui_local_agent_interface(placement)
+        elif iface.protocol == "openai-http":
+            iface = llm_agent_interface_for_placement(placement)
         return replace(self, placement=placement, agent_interface=iface)
 
     def with_favorite(self, favorite: bool) -> CheatCode:
@@ -895,7 +1003,23 @@ def builtin_samurai_cheat_codes() -> tuple[CheatCode, ...]:
             group="Coding",
             template_id="samurai_contextpack_strict",
             description="Default 3T split: Spark TP2 compiles ContextPacks, 5060 Ti executes hydrated slices.",
-            settings=(("threshold_tokens", "17000"), ("cross_file_min_files", "3")),
+            settings=(
+                ("primary_model", "DeepSeek-V4.1-Flash-1017"),
+                ("primary_host", "spark-tp2"),
+                ("secondary_model", "prism-ml/bonsai-27b"),
+                ("secondary_host", "spire-gpu"),
+                ("enable_thinking", "false"),
+                ("reasoning_effort", "none"),
+                ("context_length", "16384"),
+                ("max_tokens", "4096"),
+                ("temperature", "0.2"),
+                ("top_p", "0.95"),
+                ("eval_batch_size", "1024"),
+                ("concurrency", "1"),
+                ("structured_output", "true"),
+                ("threshold_tokens", "17000"),
+                ("cross_file_min_files", "3"),
+            ),
             placement=plc,
             agent_interface=iface,
         ),
@@ -905,7 +1029,23 @@ def builtin_samurai_cheat_codes() -> tuple[CheatCode, ...]:
             group="Coding",
             template_id="samurai_spark_heavy",
             description="Routes multi-file & medium prompts (>8k tok) early to Spark TP2 compiler.",
-            settings=(("threshold_tokens", "8000"), ("cross_file_min_files", "2")),
+            settings=(
+                ("primary_model", "DeepSeek-V4.1-Flash-1017"),
+                ("primary_host", "spark-tp2"),
+                ("secondary_model", "prism-ml/bonsai-27b"),
+                ("secondary_host", "spire-gpu"),
+                ("enable_thinking", "false"),
+                ("reasoning_effort", "low"),
+                ("context_length", "16384"),
+                ("max_tokens", "4096"),
+                ("temperature", "0.2"),
+                ("top_p", "0.95"),
+                ("eval_batch_size", "1024"),
+                ("concurrency", "1"),
+                ("structured_output", "true"),
+                ("threshold_tokens", "8000"),
+                ("cross_file_min_files", "2"),
+            ),
             placement=plc,
             agent_interface=iface,
         ),
@@ -931,7 +1071,20 @@ def builtin_dsf_v41_gb10_cheat_codes() -> tuple[CheatCode, ...]:
             template_id="dsf_v41_tp2_fast_coding",
             description="Direct dual-GB10 TensorFold TP2 (128k ctx) with thinking disabled for fast tool-calling.",
             models=model_dep,
-            settings=(("tp_size", "2"), ("enable_thinking", "false"), ("context_length", "131072")),
+            settings=(
+                ("primary_model", "DeepSeek-V4.1-Flash-1017"),
+                ("primary_host", "spark-tp2"),
+                ("tp_size", "2"),
+                ("enable_thinking", "false"),
+                ("reasoning_effort", "none"),
+                ("context_length", "131072"),
+                ("max_tokens", "8192"),
+                ("temperature", "0.2"),
+                ("top_p", "0.95"),
+                ("eval_batch_size", "2048"),
+                ("concurrency", "4"),
+                ("structured_output", "false"),
+            ),
             placement=plc,
             agent_interface=iface,
         ),
@@ -942,7 +1095,20 @@ def builtin_dsf_v41_gb10_cheat_codes() -> tuple[CheatCode, ...]:
             template_id="dsf_v41_tp2_deep_reasoning",
             description="Direct dual-GB10 TensorFold TP2 (128k ctx) with DeepSeek reasoning tokens enabled.",
             models=model_dep,
-            settings=(("tp_size", "2"), ("enable_thinking", "true"), ("context_length", "131072")),
+            settings=(
+                ("primary_model", "DeepSeek-V4.1-Flash-1017"),
+                ("primary_host", "spark-tp2"),
+                ("tp_size", "2"),
+                ("enable_thinking", "true"),
+                ("reasoning_effort", "high"),
+                ("context_length", "131072"),
+                ("max_tokens", "16384"),
+                ("temperature", "0.6"),
+                ("top_p", "0.95"),
+                ("eval_batch_size", "2048"),
+                ("concurrency", "2"),
+                ("structured_output", "false"),
+            ),
             placement=plc,
             agent_interface=iface,
         ),

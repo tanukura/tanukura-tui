@@ -37,8 +37,16 @@ from tanukura_tui.console_deck import (
 )
 from tanukura_tui.rom_genie import (
     COMPUTE_PLACEMENTS,
+    LLM_CONCURRENCY_PRESETS,
+    LLM_CONTEXT_PRESETS,
+    LLM_EVAL_BATCH_PRESETS,
+    LLM_MAX_TOKENS_PRESETS,
+    LLM_REASONING_EFFORT_PRESETS,
+    LLM_TEMPERATURE_PRESETS,
+    LLM_TOP_P_PRESETS,
     SPARK_ATTENTIONS,
     CheatCode,
+    CheatModelDep,
     HostModelAudit,
     ModelPipelinePlan,
     group_cheat_codes,
@@ -157,6 +165,7 @@ class RomGeniePanel:
         deck: ConsoleDeckState | None = None,
         *,
         library: CartridgeLibrary | None = None,
+        models: Sequence[str] = (),
         audit_provider: Callable[[CartridgeSpec, CheatCode], tuple[HostModelAudit, ...]] | None = None,
         on_refresh_hosts: Callable[[], None] | None = None,
         disk_provider: Callable[[], tuple[DiskVolume, ...]] | None = None,
@@ -170,6 +179,7 @@ class RomGeniePanel:
             if library is not None
             else (deck.library if deck is not None else CartridgeLibrary())
         )
+        self.models: tuple[str, ...] = tuple(str(m).strip() for m in models if str(m).strip())
         self._audit_provider = audit_provider
         self._on_refresh_hosts = on_refresh_hosts
         self._disk_provider = disk_provider
@@ -180,6 +190,7 @@ class RomGeniePanel:
         self.focused: bool = False
         self.focus_zone: str = "workshop"  # "workshop" | "catalog"
         self.cursor: int = 0
+        self.workshop_scroll: int = 0
         self.selected_cart_id: str = ""
         self.selected_cheat_code: str = ""
 
@@ -190,12 +201,13 @@ class RomGeniePanel:
         self.catalog_index: int = 0
         self.catalog_scroll: int = 0
 
-        # Inline new Cheat Code creation & download confirmation state
+        # Inline new / clone Cheat Code creation & download confirmation state
         self.creating: bool = False
+        self.creating_mode: str = "new"  # "new" | "clone"
         self.draft_name: str = ""
         self.pending_download_plan: ModelPipelinePlan | None = None
         self.last_pipeline_plan: ModelPipelinePlan | None = None
-        self.status_message: str = "alt+t focus · Tab tabs · Shift+Tab bento · alt+f fav · ←/→ placement · / search"
+        self.status_message: str = "alt+t focus · Tab tabs · Shift+Tab bento · alt+f fav · ←/→ edit params · / search"
 
     # -- active cart & cheat resolution --------------------------------------
     def _current_cart(self) -> CartridgeSpec | None:
@@ -285,6 +297,8 @@ class RomGeniePanel:
         self.search_query = ""
         self.catalog_index = 0
         self.catalog_scroll = 0
+        self.cursor = 0
+        self.workshop_scroll = 0
         self.status_message = f"Viewing ROM Genie for {nxt.name} ({len(nxt.cheat_codes)} cheat codes)"
         return nxt
 
@@ -301,7 +315,7 @@ class RomGeniePanel:
         self.status_message = f"Selected {nxt.code} · {nxt.name}"
         return nxt
 
-    def _update_cheat_placement(self, updater: Callable[[CheatCode], CheatCode]) -> CheatCode | None:
+    def _update_cheat(self, updater: Callable[[CheatCode], CheatCode], *, status: str = "") -> CheatCode | None:
         cart = self._current_cart()
         cheat = self._current_cheat(cart)
         if cart is None or cheat is None:
@@ -310,11 +324,16 @@ class RomGeniePanel:
         updated_cart = cart.with_updated_cheat(updated_cheat, activate=False)
         self._save_cart(updated_cart)
         self.selected_cheat_code = updated_cheat.code
-        self.status_message = (
-            f"Updated {updated_cheat.code} → {updated_cheat.placement.label} "
-            f"({updated_cheat.placement.role_map_summary()})"
-        )
+        if status:
+            self.status_message = status
+        else:
+            params_tag = updated_cheat.llm_params_summary()
+            suffix = params_tag if (cart.application != "comfyui" and params_tag) else updated_cheat.placement.role_map_summary()
+            self.status_message = f"Updated {updated_cheat.code} → {updated_cheat.placement.label} ({suffix})"
         return updated_cheat
+
+    def _update_cheat_placement(self, updater: Callable[[CheatCode], CheatCode]) -> CheatCode | None:
+        return self._update_cheat(updater)
 
     def apply_selected_cheat(self) -> CheatCode | None:
         """Arm the selected Cheat Code on the cartridge and trigger live hot-swap if booted on `TTS`."""
@@ -383,7 +402,128 @@ class RomGeniePanel:
         self.status_message = f"★ MINTED {created.code} · {created.name} on {updated.name}"
         return created
 
+    def clone_selected_cheat(self, name: str) -> CheatCode | None:
+        cart = self._current_cart()
+        cheat = self._current_cheat(cart)
+        clean = (name or "").strip()
+        if cart is None or cheat is None or not clean:
+            return None
+        updated, cloned = cart.with_cloned_cheat(cheat.code, clean, activate=True)
+        self._save_cart(updated)
+        self.selected_cheat_code = cloned.code
+        self.status_message = f"★ CLONED {cheat.code} → {cloned.code} · {cloned.name} ({cloned.placement.label})"
+        return cloned
+
     # -- workshop fields & keys ----------------------------------------------
+    @staticmethod
+    def _is_llm_cart(cart: CartridgeSpec | None) -> bool:
+        return cart is not None and cart.application != "comfyui"
+
+    def _model_choices(
+        self,
+        cart: CartridgeSpec | None,
+        cheat: CheatCode | None,
+        *,
+        allow_none: bool = False,
+    ) -> list[str]:
+        seen: list[str] = []
+
+        def _add(val: str) -> None:
+            clean = str(val or "").strip()
+            if clean and clean != "(none)" and clean not in seen:
+                seen.append(clean)
+
+        if cheat is not None:
+            _add(cheat.setting("primary_model"))
+            _add(cheat.setting("secondary_model"))
+            for dep in cheat.models:
+                _add(dep.name)
+        if cart is not None:
+            for role in cart.roles:
+                _add(role.model)
+        for m in self.models:
+            _add(m)
+
+        if allow_none:
+            return ["(none)", *seen]
+        return seen or ["(default)"]
+
+    @staticmethod
+    def _llm_param(cart: CartridgeSpec | None, cheat: CheatCode, key: str) -> str:
+        val = cheat.setting(key)
+        if val:
+            return val
+        primary = cart.roles[0] if (cart is not None and cart.roles) else None
+        secondary = cart.roles[1] if (cart is not None and len(cart.roles) > 1) else None
+        if key == "primary_model":
+            return (primary.model if primary is not None and primary.model else cheat.primary_model_name) or "(default)"
+        if key == "primary_host":
+            return (primary.target if primary is not None and primary.target else cheat.placement.diffusion_host) or "spire-gpu"
+        if key == "secondary_model":
+            return secondary.model if (secondary is not None and secondary.model) else "(none)"
+        if key == "secondary_host":
+            return (secondary.target if secondary is not None and secondary.target else cheat.placement.aux_host) or "spire-gpu"
+        if key == "enable_thinking":
+            if primary is not None:
+                return "true" if primary.thinking else "false"
+            return "false"
+        if key == "reasoning_effort":
+            return "auto"
+        if key == "context_length":
+            return str(primary.context_length) if (primary is not None and primary.context_length) else "131072"
+        if key == "max_tokens":
+            return str(primary.max_tokens) if (primary is not None and primary.max_tokens) else "auto"
+        if key == "temperature":
+            return "auto"
+        if key == "top_p":
+            return "auto"
+        if key == "eval_batch_size":
+            return "auto"
+        if key == "concurrency":
+            return str(primary.concurrency) if (primary is not None and primary.concurrency) else "1"
+        if key == "structured_output":
+            if primary is not None:
+                return "true" if primary.structured_output else "false"
+            return "false"
+        return ""
+
+    @staticmethod
+    def _fmt_ctx(raw: str) -> str:
+        s = str(raw or "").strip()
+        if s.isdigit():
+            n = int(s)
+            return f"{n // 1024}k" if (n >= 1024 and n % 1024 == 0) else str(n)
+        return s or "auto"
+
+    @staticmethod
+    def _placement_for_llm_hosts(primary_host: str, secondary_model: str, secondary_host: str, cur_plc: object) -> object:
+        ph = (primary_host or "spire-gpu").strip().lower()
+        sm = (secondary_model or "").strip()
+        sh = (secondary_host or ph).strip().lower()
+        if not sm or sm == "(none)":
+            if ph == "spark-tp2":
+                return placement_preset("sparks-tp")
+            if ph == "spark-a":
+                return placement_preset("spark-a")
+            if ph == "spark-b":
+                return placement_preset("spark-b")
+            return placement_preset("local-5060ti")
+        hosts = {ph, sh}
+        if "spire-gpu" in hosts and any(h in ("spark-a", "spark-b", "spark-tp2") for h in hosts):
+            mode = "hybrid-5060ti-sparks"
+        elif ph == "spark-tp2" and sh == "spark-tp2":
+            mode = "sparks-tp"
+        elif ph != sh and all(h in ("spark-a", "spark-b", "spark-tp2") for h in hosts):
+            mode = "sparks-split"
+        elif ph == "spark-a":
+            mode = "spark-a"
+        elif ph == "spark-b":
+            mode = "spark-b"
+        else:
+            mode = "local-5060ti"
+        base = placement_preset(mode)
+        return replace(base, diffusion_host=ph, encoder_host=ph, aux_host=sh)
+
     @staticmethod
     def _step(options: Sequence[object], cur: object, delta: int) -> object:
         if not options:
@@ -412,23 +552,62 @@ class RomGeniePanel:
         ]
         if cheat is not None:
             plc = cheat.placement
-            fields.extend(
-                [
-                    _GenieField("placement", "placement mode", "cycle", plc.label),
-                    _GenieField("diffusion_host", "diffusion / unet", "cycle", plc.diffusion_host),
-                    _GenieField("encoder_host", "text enc / vlm", "cycle", plc.encoder_host),
-                    _GenieField("aux_host", "vae / pre / aux", "cycle", plc.aux_host),
-                ]
-            )
-            if plc.uses_sparks:
+            if self._is_llm_cart(cart):
+                prim_model = self._llm_param(cart, cheat, "primary_model")
+                prim_host = self._llm_param(cart, cheat, "primary_host")
+                sec_model = self._llm_param(cart, cheat, "secondary_model")
+                sec_host = self._llm_param(cart, cheat, "secondary_host")
+                think_on = self._llm_param(cart, cheat, "enable_thinking").strip().lower() in ("1", "true", "yes", "on")
+                effort = self._llm_param(cart, cheat, "reasoning_effort") or "auto"
+                ctx_lbl = self._fmt_ctx(self._llm_param(cart, cheat, "context_length"))
+                max_tok = self._llm_param(cart, cheat, "max_tokens") or "auto"
+                temp = self._llm_param(cart, cheat, "temperature") or "auto"
+                top_p = self._llm_param(cart, cheat, "top_p") or "auto"
+                batch = self._llm_param(cart, cheat, "eval_batch_size") or "auto"
+                par = self._llm_param(cart, cheat, "concurrency") or "1"
+                struct_on = self._llm_param(cart, cheat, "structured_output").strip().lower() in ("1", "true", "yes", "on")
+
                 fields.extend(
                     [
-                        _GenieField("spark_attention", "spark attention", "cycle", plc.spark_attention.upper()),
-                        _GenieField("spark_reserve", "spark reserve", "cycle", f"{plc.spark_reserve_vram_gb} GB"),
-                        _GenieField("spark_bf16", "spark bf16 fast", "bool", "ON" if plc.spark_bf16 else "OFF"),
-                        _GenieField("spark_dynamic", "gb10 dynamicvram", "bool", "ON" if plc.spark_dynamic_vram else "OFF"),
+                        _GenieField("placement", "placement mode", "cycle", plc.label),
+                        _GenieField("primary_model", "primary model", "cycle", prim_model),
+                        _GenieField("primary_host", "primary host", "cycle", prim_host),
+                        _GenieField("secondary_model", "secondary model", "cycle", sec_model),
                     ]
                 )
+                if sec_model != "(none)" or plc.mode in ("sparks-split", "hybrid-5060ti-sparks"):
+                    fields.append(_GenieField("secondary_host", "secondary host", "cycle", sec_host))
+                fields.extend(
+                    [
+                        _GenieField("enable_thinking", "thinking", "bool", "ON" if think_on else "OFF"),
+                        _GenieField("reasoning_effort", "reasoning effort", "cycle", effort),
+                        _GenieField("context_length", "context length", "cycle", ctx_lbl),
+                        _GenieField("max_tokens", "max tokens", "cycle", max_tok),
+                        _GenieField("temperature", "temperature", "cycle", temp),
+                        _GenieField("top_p", "top p", "cycle", top_p),
+                        _GenieField("eval_batch_size", "eval batch size", "cycle", batch),
+                        _GenieField("concurrency", "parallel / conc", "cycle", par),
+                        _GenieField("structured_output", "structured json", "bool", "ON" if struct_on else "OFF"),
+                    ]
+                )
+            else:
+                fields.extend(
+                    [
+                        _GenieField("placement", "placement mode", "cycle", plc.label),
+                        _GenieField("diffusion_host", "diffusion / unet", "cycle", plc.diffusion_host),
+                        _GenieField("encoder_host", "text enc / vlm", "cycle", plc.encoder_host),
+                        _GenieField("aux_host", "vae / pre / aux", "cycle", plc.aux_host),
+                    ]
+                )
+                if plc.uses_sparks:
+                    fields.extend(
+                        [
+                            _GenieField("spark_attention", "spark attention", "cycle", plc.spark_attention.upper()),
+                            _GenieField("spark_reserve", "spark reserve", "cycle", f"{plc.spark_reserve_vram_gb} GB"),
+                            _GenieField("spark_bf16", "spark bf16 fast", "bool", "ON" if plc.spark_bf16 else "OFF"),
+                            _GenieField("spark_dynamic", "gb10 dynamicvram", "bool", "ON" if plc.spark_dynamic_vram else "OFF"),
+                        ]
+                    )
 
         is_booted = (
             self.deck is not None
@@ -438,7 +617,9 @@ class RomGeniePanel:
             and self.deck.inserted.cart_id == cart.cart_id
         )
         apply_lbl = "★ APPLY & HOT-SWAP" if is_booted else "★ APPLY & ARM CHEAT"
-        fields.append(_GenieField("apply", apply_lbl, "action", "save placement & activate"))
+        fields.append(_GenieField("apply", apply_lbl, "action", "apply template params & activate"))
+        if cheat is not None:
+            fields.append(_GenieField("clone_cheat", "⧉ CLONE CHEAT", "action", f"copy {cheat.code} into custom XXXX-XXXX"))
         fields.append(
             _GenieField(
                 "resolve_models",
@@ -453,6 +634,7 @@ class RomGeniePanel:
 
     def _adjust(self, field: _GenieField, delta: int) -> str:
         k = field.key
+        cart = self._current_cart()
         if k == "cartridge":
             self.cycle_cartridge(delta)
             return "loaded"
@@ -460,9 +642,173 @@ class RomGeniePanel:
             self.cycle_cheat(delta)
             return "nav"
         if k == "placement":
-            self._update_cheat_placement(
-                lambda c: c.with_placement(
-                    placement_preset(str(self._step(COMPUTE_PLACEMENTS, c.placement.mode, delta)))
+            def _apply_placement(c: CheatCode) -> CheatCode:
+                next_mode = str(self._step(COMPUTE_PLACEMENTS, c.placement.mode, delta))
+                new_plc = placement_preset(next_mode)
+                updated = c.with_placement(new_plc)
+                if self._is_llm_cart(cart):
+                    updates: dict[str, str | None] = {
+                        "primary_host": new_plc.diffusion_host,
+                        "tp_size": "2" if next_mode == "sparks-tp" else None,
+                    }
+                    if next_mode in ("sparks-split", "hybrid-5060ti-sparks"):
+                        updates["secondary_host"] = new_plc.aux_host
+                    else:
+                        updates["secondary_host"] = None
+                    updated = updated.with_settings(updates)
+                return updated
+
+            self._update_cheat(_apply_placement)
+            return "edit"
+        if k == "primary_model":
+            def _set_primary_model(c: CheatCode) -> CheatCode:
+                choices = self._model_choices(cart, c, allow_none=False)
+                cur_val = self._llm_param(cart, c, "primary_model")
+                nxt = str(self._step(choices, cur_val, delta))
+                updated = c.with_setting("primary_model", nxt)
+                if nxt and nxt != "(default)":
+                    rest = tuple(m for m in updated.models[1:]) if len(updated.models) > 1 else ()
+                    cur_dep = updated.models[0] if updated.models else CheatModelDep(nxt, "tensorfold")
+                    new_dep = replace(cur_dep, name=nxt)
+                    updated = replace(updated, models=(new_dep, *rest))
+                return updated
+
+            self._update_cheat(_set_primary_model)
+            return "edit"
+        if k == "primary_host":
+            def _set_primary_host(c: CheatCode) -> CheatCode:
+                cur_host = self._llm_param(cart, c, "primary_host")
+                nxt = str(self._step(_DIFFUSION_HOSTS, cur_host, delta))
+                sec_model = self._llm_param(cart, c, "secondary_model")
+                sec_host = self._llm_param(cart, c, "secondary_host")
+                new_plc = self._placement_for_llm_hosts(nxt, sec_model, sec_host, c.placement)
+                updated = c.with_placement(new_plc)  # type: ignore[arg-type]
+                return updated.with_settings(
+                    {
+                        "primary_host": nxt,
+                        "tp_size": "2" if nxt == "spark-tp2" else None,
+                    }
+                )
+
+            self._update_cheat(_set_primary_host)
+            return "edit"
+        if k == "secondary_model":
+            def _set_secondary_model(c: CheatCode) -> CheatCode:
+                choices = self._model_choices(cart, c, allow_none=True)
+                cur_val = self._llm_param(cart, c, "secondary_model")
+                nxt = str(self._step(choices, cur_val, delta))
+                prim_host = self._llm_param(cart, c, "primary_host")
+                sec_host = self._llm_param(cart, c, "secondary_host")
+                if nxt != "(none)" and (
+                    sec_host == prim_host
+                    or (prim_host == "spark-tp2" and sec_host in ("spark-a", "spark-b", "spark-tp2"))
+                ):
+                    sec_host = "spire-gpu" if prim_host != "spire-gpu" else "spark-a"
+                new_plc = self._placement_for_llm_hosts(prim_host, nxt, sec_host, c.placement)
+                updated = c.with_placement(new_plc)  # type: ignore[arg-type]
+                return updated.with_settings(
+                    {
+                        "secondary_model": None if nxt == "(none)" else nxt,
+                        "secondary_host": None if nxt == "(none)" else sec_host,
+                    }
+                )
+
+            self._update_cheat(_set_secondary_model)
+            return "edit"
+        if k == "secondary_host":
+            def _set_secondary_host(c: CheatCode) -> CheatCode:
+                cur_host = self._llm_param(cart, c, "secondary_host")
+                nxt = str(self._step(_DIFFUSION_HOSTS, cur_host, delta))
+                prim_host = self._llm_param(cart, c, "primary_host")
+                sec_model = self._llm_param(cart, c, "secondary_model")
+                new_plc = self._placement_for_llm_hosts(prim_host, sec_model, nxt, c.placement)
+                updated = c.with_placement(new_plc)  # type: ignore[arg-type]
+                return updated.with_setting("secondary_host", nxt)
+
+            self._update_cheat(_set_secondary_host)
+            return "edit"
+        if k == "enable_thinking":
+            def _toggle_think(c: CheatCode) -> CheatCode:
+                cur = self._llm_param(cart, c, "enable_thinking").strip().lower() in ("1", "true", "yes", "on")
+                nxt = not cur
+                cur_eff = self._llm_param(cart, c, "reasoning_effort").strip().lower()
+                updates: dict[str, str | None] = {"enable_thinking": "true" if nxt else "false"}
+                if not nxt:
+                    updates["reasoning_effort"] = "none"
+                elif cur_eff == "none":
+                    updates["reasoning_effort"] = "auto"
+                return c.with_settings(updates)
+
+            self._update_cheat(_toggle_think)
+            return "edit"
+        if k == "reasoning_effort":
+            def _step_effort(c: CheatCode) -> CheatCode:
+                cur = self._llm_param(cart, c, "reasoning_effort") or "auto"
+                nxt = str(self._step(LLM_REASONING_EFFORT_PRESETS, cur, delta))
+                updates: dict[str, str | None] = {"reasoning_effort": nxt}
+                if nxt == "none":
+                    updates["enable_thinking"] = "false"
+                elif nxt in ("minimal", "low", "medium", "high"):
+                    updates["enable_thinking"] = "true"
+                return c.with_settings(updates)
+
+            self._update_cheat(_step_effort)
+            return "edit"
+        if k == "context_length":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "context_length",
+                    str(self._step(LLM_CONTEXT_PRESETS, self._llm_param(cart, c, "context_length"), delta)),
+                )
+            )
+            return "edit"
+        if k == "max_tokens":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "max_tokens",
+                    str(self._step(LLM_MAX_TOKENS_PRESETS, self._llm_param(cart, c, "max_tokens"), delta)),
+                )
+            )
+            return "edit"
+        if k == "temperature":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "temperature",
+                    str(self._step(LLM_TEMPERATURE_PRESETS, self._llm_param(cart, c, "temperature"), delta)),
+                )
+            )
+            return "edit"
+        if k == "top_p":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "top_p",
+                    str(self._step(LLM_TOP_P_PRESETS, self._llm_param(cart, c, "top_p"), delta)),
+                )
+            )
+            return "edit"
+        if k == "eval_batch_size":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "eval_batch_size",
+                    str(self._step(LLM_EVAL_BATCH_PRESETS, self._llm_param(cart, c, "eval_batch_size"), delta)),
+                )
+            )
+            return "edit"
+        if k == "concurrency":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "concurrency",
+                    str(self._step(LLM_CONCURRENCY_PRESETS, self._llm_param(cart, c, "concurrency"), delta)),
+                )
+            )
+            return "edit"
+        if k == "structured_output":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "structured_output",
+                    "false"
+                    if self._llm_param(cart, c, "structured_output").strip().lower() in ("1", "true", "yes", "on")
+                    else "true",
                 )
             )
             return "edit"
@@ -570,15 +916,20 @@ class RomGeniePanel:
                 return "menu-back"
             return "noop"
 
-        # Inline new Cheat Code name typing
+        # Inline new / clone Cheat Code name typing
         if self.creating:
             if k in ("escape", "esc"):
                 self.creating = False
+                self.creating_mode = "new"
                 self.draft_name = ""
                 return "menu-back"
             if k in ("enter", "return"):
-                created = self.mint_cheat_code(self.draft_name)
+                if self.creating_mode == "clone":
+                    created = self.clone_selected_cheat(self.draft_name)
+                else:
+                    created = self.mint_cheat_code(self.draft_name)
                 self.creating = False
+                self.creating_mode = "new"
                 self.draft_name = ""
                 return "cheat-created" if created is not None else "noop"
             if k in ("backspace", "ctrl-h"):
@@ -733,8 +1084,15 @@ class RomGeniePanel:
             if cur.key == "resolve_models":
                 plan = self.resolve_selected_models()
                 return "select" if plan is not None else "noop"
+            if cur.key == "clone_cheat":
+                self.creating = True
+                self.creating_mode = "clone"
+                cur_cheat = self._current_cheat(self._current_cart())
+                self.draft_name = f"{cur_cheat.name[:24]} Custom" if cur_cheat is not None else ""
+                return "edit"
             if cur.key == "new_cheat":
                 self.creating = True
+                self.creating_mode = "new"
                 self.draft_name = ""
                 return "edit"
             if cur.key == "refresh_hosts":
@@ -834,10 +1192,22 @@ class RomGeniePanel:
 
         body.append("")
         body.append(_pad(f"{ANSI_BOLD}{red}COMPUTE SPLIT{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
-        body.append(_pad(f"{cream}{cheat.placement.role_map_summary()}{ANSI_RESET}", inner_w))
-        if cheat.placement.uses_sparks:
-            flags = " ".join(cheat.placement.spark_cli_flags())
-            body.append(_pad(f"{muted}GB10: {flags}{ANSI_RESET}", inner_w))
+        if self._is_llm_cart(cart):
+            p_model = self._llm_param(cart, cheat, "primary_model")
+            p_host = self._llm_param(cart, cheat, "primary_host")
+            s_model = self._llm_param(cart, cheat, "secondary_model")
+            s_host = self._llm_param(cart, cheat, "secondary_host")
+            body.append(_pad(f"{cream}1° {p_model} {muted}@ {cream}{p_host}{ANSI_RESET}", inner_w))
+            if s_model and s_model != "(none)":
+                body.append(_pad(f"{cream}2° {s_model} {muted}@ {cream}{s_host}{ANSI_RESET}", inner_w))
+            params_sum = cheat.llm_params_summary()
+            if params_sum:
+                body.append(_pad(f"{muted}PARAMS {cream}{params_sum}{ANSI_RESET}", inner_w))
+        else:
+            body.append(_pad(f"{cream}{cheat.placement.role_map_summary()}{ANSI_RESET}", inner_w))
+            if cheat.placement.uses_sparks:
+                flags = " ".join(cheat.placement.spark_cli_flags())
+                body.append(_pad(f"{muted}GB10: {flags}{ANSI_RESET}", inner_w))
 
         body.append("")
         body.append(_pad(f"{ANSI_BOLD}{red}AGENT API & MCP{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
@@ -1067,57 +1437,104 @@ class RomGeniePanel:
         fields = self._fields()
         self.cursor = max(0, min(self.cursor, len(fields) - 1))
 
-        ws_body: list[str] = [
+        ws_header: list[str] = [
             _pad(
-                f"{muted}Configure per-cart {cream}Cheat Codes{muted}, Spark/5060 Ti placement & VRAM checks ({cream}Shift+Tab{muted} catalog){ANSI_RESET}",
+                f"{muted}Configure {cream}Cheat Codes{muted}, model params & host placement ({cream}Shift+Tab{muted} catalog){ANSI_RESET}",
                 inner_w,
             ),
             "",
         ]
         lbl_w = min(18, max(12, inner_w // 4))
+        field_rows: list[tuple[int, str]] = []
         for idx, fld in enumerate(fields):
             selected = ws_active and idx == self.cursor
             ptr = f"{ANSI_BOLD}{red}▸{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if selected else " "
             if fld.kind == "action":
                 if idx > 0 and fields[idx - 1].kind != "action":
-                    ws_body.append("")
-                if fld.key == "new_cheat" and self.creating:
-                    ws_body.append(
-                        _pad(
-                            f"{ptr} {ANSI_BOLD}{ok}NEW CHEAT:{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
-                            f"{ANSI_BOLD}{cream}{self.draft_name}{red}█{ANSI_NORMAL_INTENSITY}{ANSI_RESET}",
-                            inner_w,
+                    field_rows.append((-1, ""))
+                if self.creating and (
+                    (fld.key == "new_cheat" and self.creating_mode == "new")
+                    or (fld.key == "clone_cheat" and self.creating_mode == "clone")
+                ):
+                    prompt_lbl = "CLONE AS:" if self.creating_mode == "clone" else "NEW CHEAT:"
+                    field_rows.append(
+                        (
+                            idx,
+                            _pad(
+                                f"{ptr} {ANSI_BOLD}{ok}{prompt_lbl}{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
+                                f"{ANSI_BOLD}{cream}{self.draft_name}{red}█{ANSI_NORMAL_INTENSITY}{ANSI_RESET}",
+                                inner_w,
+                            ),
                         )
                     )
                     continue
                 if fld.key == "resolve_models" and self.pending_download_plan is not None:
                     p = self.pending_download_plan
-                    ws_body.append(
-                        _pad(
-                            f"{ptr} {ANSI_BOLD}{red}[ DOWNLOAD {len(p.missing_items)} (~{p.required_download_gb:.1f}G)? ]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
-                            f"{ok}[Y/Enter] yes{ANSI_RESET} · {muted}[Esc/N] no{ANSI_RESET}",
-                            inner_w,
+                    field_rows.append(
+                        (
+                            idx,
+                            _pad(
+                                f"{ptr} {ANSI_BOLD}{red}[ DOWNLOAD {len(p.missing_items)} (~{p.required_download_gb:.1f}G)? ]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
+                                f"{ok}[Y/Enter] yes{ANSI_RESET} · {muted}[Esc/N] no{ANSI_RESET}",
+                                inner_w,
+                            ),
                         )
                     )
                     continue
                 btn = f"{ANSI_BOLD}{red}[ {fld.label} ]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if selected else f"{cream}[ {fld.label} ]{ANSI_RESET}"
-                ws_body.append(_pad(f"{ptr} {btn}  {muted}{fld.value_text}{ANSI_RESET}", inner_w))
+                field_rows.append((idx, _pad(f"{ptr} {btn}  {muted}{fld.value_text}{ANSI_RESET}", inner_w)))
             else:
                 lbl_sgr = f"{ANSI_BOLD}{cream}" if selected else muted
                 lbl = f"{lbl_sgr}{fld.label:<{lbl_w}}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
                 if fld.kind == "cycle":
                     al = f"{red}◀ {ANSI_RESET}" if selected else "  "
                     ar = f"{red} ▶{ANSI_RESET}" if selected else ""
-                    ws_body.append(_pad(f"{ptr} {lbl} {al}{ANSI_BOLD if selected else ''}{cream}{fld.value_text}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}{ar}", inner_w))
+                    field_rows.append(
+                        (
+                            idx,
+                            _pad(
+                                f"{ptr} {lbl} {al}{ANSI_BOLD if selected else ''}{cream}{fld.value_text}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}{ar}",
+                                inner_w,
+                            ),
+                        )
+                    )
                 else:
                     vs = ok if fld.value_text == "ON" else muted
-                    ws_body.append(_pad(f"{ptr} {lbl}   {ANSI_BOLD if selected else ''}{vs}{fld.value_text}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+                    field_rows.append(
+                        (
+                            idx,
+                            _pad(
+                                f"{ptr} {lbl}   {ANSI_BOLD if selected else ''}{vs}{fld.value_text}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}",
+                                inner_w,
+                            ),
+                        )
+                    )
 
-        ws_body.append("")
+        # Keep Workshop bento strictly bounded to `_AUDIT_BENTO_OUTER_HEIGHT` (26 outer rows = 24 body rows)
+        # so `HOST AUDIT & API` stays aligned and the double-height Catalog below never shifts down.
+        viewport_h = max(6, _AUDIT_BENTO_BODY_ROWS - len(ws_header) - 2)
+        cursor_row = next((i for i, (fi, _) in enumerate(field_rows) if fi == self.cursor), 0)
+        if cursor_row < self.workshop_scroll:
+            self.workshop_scroll = cursor_row
+        elif cursor_row >= self.workshop_scroll + viewport_h:
+            self.workshop_scroll = cursor_row - viewport_h + 1
+        max_scroll = max(0, len(field_rows) - viewport_h)
+        self.workshop_scroll = max(0, min(self.workshop_scroll, max_scroll))
+
+        visible_fields = [row for _, row in field_rows[self.workshop_scroll : self.workshop_scroll + viewport_h]]
+        if side_audit and len(visible_fields) < viewport_h:
+            visible_fields.extend([""] * (viewport_h - len(visible_fields)))
+
         st_sgr = ok if "★" in self.status_message else muted
-        ws_body.append(_pad(f"{st_sgr}{self.status_message}{ANSI_RESET}", inner_w))
+        ws_footer: list[str] = ["", _pad(f"{st_sgr}{self.status_message}{ANSI_RESET}", inner_w)]
+        ws_body = [*ws_header, *visible_fields, *ws_footer]
 
-        ws_title = "ROM GENIE · CHEAT WORKSHOP · FOCUS" if ws_active else "ROM GENIE · CHEAT WORKSHOP"
+        scroll_tag = f" · {self.cursor + 1}/{len(fields)} ↕" if len(field_rows) > viewport_h else ""
+        ws_title = (
+            f"ROM GENIE · CHEAT WORKSHOP{scroll_tag} · FOCUS"
+            if ws_active
+            else f"ROM GENIE · CHEAT WORKSHOP{scroll_tag}"
+        )
         ws_box = _bento_box("秘", ws_title, ws_body, box_w, active=ws_active)
         audit_box = self._audit_bento(audit_w, cart, cheat) if side_audit else []
 

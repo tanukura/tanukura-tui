@@ -323,12 +323,69 @@ class CartridgeSpec:
         custom_nodes: tuple[str, ...] = (),
         node_types: tuple[str, ...] = (),
         settings: tuple[tuple[str, str], ...] = (),
+        placement: CheatComputePlacement | None = None,
+        agent_interface: CheatAgentInterface | None = None,
         activate: bool = True,
     ) -> tuple[CartridgeSpec, CheatCode]:
         """Mint a new cart-unique `XXXX-XXXX` Cheat Code and attach it to this cartridge."""
+        from tanukura_tui.rom_genie import (
+            comfyui_local_agent_interface,
+            llm_agent_interface_for_placement,
+            placement_preset,
+        )
+
         existing = [c.code for c in self.cheat_codes]
         seed = template_id or name or f"custom-{len(existing) + 1}"
         hex_code = generate_cheat_hex_code(self.cart_id, seed, existing_codes=existing)
+
+        eff_plc = placement
+        if eff_plc is None:
+            if self.workflow == "tp-cluster":
+                eff_plc = placement_preset("sparks-tp")
+            elif self.workflow == "3-tier-hybrid":
+                eff_plc = placement_preset("hybrid-5060ti-sparks")
+            else:
+                eff_plc = placement_preset("local-5060ti")
+
+        eff_iface = agent_interface
+        if eff_iface is None:
+            if self.application == "comfyui":
+                eff_iface = comfyui_local_agent_interface(eff_plc)
+            elif self.roles:
+                eff_iface = llm_agent_interface_for_placement(eff_plc)
+            else:
+                eff_iface = CheatAgentInterface()
+
+        eff_settings = settings
+        if not eff_settings and self.application != "comfyui" and self.roles:
+            primary = self.roles[0]
+            default_pairs: list[tuple[str, str]] = [
+                ("primary_model", primary.model),
+                ("primary_host", primary.target or eff_plc.diffusion_host),
+                ("enable_thinking", "true" if primary.thinking else "false"),
+                ("reasoning_effort", "auto" if primary.thinking else "none"),
+                ("context_length", str(primary.context_length)),
+                ("max_tokens", str(primary.max_tokens)),
+                ("temperature", "auto"),
+                ("top_p", "auto"),
+                ("eval_batch_size", "auto"),
+                ("concurrency", str(primary.concurrency)),
+                ("structured_output", "true" if primary.structured_output else "false"),
+            ]
+            if len(self.roles) > 1:
+                sec = self.roles[1]
+                default_pairs.extend(
+                    [
+                        ("secondary_model", sec.model),
+                        ("secondary_host", sec.target or eff_plc.aux_host),
+                    ]
+                )
+            eff_settings = tuple(default_pairs)
+
+        eff_models = models
+        if not eff_models and self.application != "comfyui" and self.roles and self.roles[0].model:
+            eff_models = (CheatModelDep(self.roles[0].model, self.roles[0].engine or "llm"),)
+
         created = CheatCode(
             code=hex_code,
             name=name,
@@ -336,10 +393,12 @@ class CartridgeSpec:
             template_id=template_id or cartridge_slug(name),
             description=description,
             template_url=template_url,
-            models=models,
+            models=eff_models,
             custom_nodes=custom_nodes,
             node_types=node_types,
-            settings=settings,
+            settings=eff_settings,
+            placement=eff_plc,
+            agent_interface=eff_iface,
         )
         updated = replace(
             self,
@@ -347,6 +406,38 @@ class CartridgeSpec:
             active_cheat_code=created.code if activate else self.active_cheat_code,
         )
         return updated, created
+
+    def with_cloned_cheat(
+        self,
+        source_code: str,
+        name: str,
+        *,
+        activate: bool = True,
+    ) -> tuple[CartridgeSpec, CheatCode]:
+        """Clone an existing Cheat Code (all params, models & placement) under a fresh `XXXX-XXXX` code."""
+        src = self.cheat_by_code(source_code)
+        if src is None:
+            return self.with_added_cheat(name, activate=activate)
+        existing = [c.code for c in self.cheat_codes]
+        clean_name = (name or "").strip() or f"{src.name} Custom"
+        hex_code = generate_cheat_hex_code(
+            self.cart_id,
+            f"clone-{src.code}-{clean_name}",
+            existing_codes=existing,
+        )
+        cloned = replace(
+            src,
+            code=hex_code,
+            name=clean_name,
+            template_id=cartridge_slug(clean_name),
+            favorite=False,
+        )
+        updated = replace(
+            self,
+            cheat_codes=(*self.cheat_codes, cloned),
+            active_cheat_code=cloned.code if activate else self.active_cheat_code,
+        )
+        return updated, cloned
 
     def role_by_name(self, name: str) -> CartridgeRole | None:
         target = name.strip().lower()
