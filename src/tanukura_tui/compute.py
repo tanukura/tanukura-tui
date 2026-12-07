@@ -243,6 +243,9 @@ class ComputeSample:
     cart_overall_decode_tps: float = 0.0
     cart_overall_e2e_tps: float = 0.0
     cart_overall_tpot_ms: float = 0.0
+    cart_overall_turns: int = 0
+    cart_overall_in_tok: int = 0
+    cart_overall_out_tok: int = 0
     cart_sparks_turns: int = 0
     cart_local_turns: int = 0
     disks: tuple[DiskVolume, ...] = ()
@@ -272,6 +275,9 @@ class ComputeSample:
             "context_window",
             "cart_sparks_turns",
             "cart_local_turns",
+            "cart_overall_turns",
+            "cart_overall_in_tok",
+            "cart_overall_out_tok",
             "cart_sparks_in_tok",
             "cart_sparks_out_tok",
             "cart_local_in_tok",

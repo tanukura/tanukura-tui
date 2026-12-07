@@ -904,32 +904,44 @@ def _cart_throughput_rows(view: ComputeView, width: int) -> list[str]:
         ]
         entries.append(("◈", _short_device_name(dev.name), live or avg, " · ".join(p for p in det if p), "focus"))
 
-    # Overall combined Cart standard tok/s across Sparks + 5060 Ti.
+    # Overall all-time combined Cart standard tok/s across all turns until reset in TUI CONFIGURATIONS.
     local_mean = (sum(local_avg_vals) / len(local_avg_vals)) if local_avg_vals else 0.0
     sparks_mean = (sum(sparks_avg_vals) / len(sparks_avg_vals)) if sparks_avg_vals else 0.0
     ov_pp = sample.cart_overall_prefill_tps if sample else 0.0
     ov_tg = sample.cart_overall_decode_tps if sample else 0.0
     ov_e2e = (sample.cart_overall_e2e_tps if sample and sample.cart_overall_e2e_tps > 0.0 else 0.0) or (
         sample.cart_overall_tps if sample and sample.cart_overall_tps > 0.0 else 0.0
-    )
+    ) or ov_tg
     if ov_e2e <= 0.0:
         active_means = [v for v in (local_mean, sparks_mean) if v > 0.0]
         ov_e2e = round(sum(active_means) / len(active_means), 1) if active_means else 0.0
     ov_tpot = (sample.cart_overall_tpot_ms if sample and sample.cart_overall_tpot_ms > 0.0 else 0.0) or (
         round(1000.0 / ov_tg, 1) if ov_tg > 0.0 else 0.0
     )
-    tot_turns = (sample.cart_local_turns + sample.cart_sparks_turns) if sample else 0
-    tot_in = (sample.cart_local_in_tok + sample.cart_sparks_in_tok) if sample else 0
-    tot_out = (sample.cart_local_out_tok + sample.cart_sparks_out_tok) if sample else 0
+    tot_turns = (
+        sample.cart_overall_turns
+        if (sample and sample.cart_overall_turns > 0)
+        else ((sample.cart_local_turns + sample.cart_sparks_turns) if sample else 0)
+    )
+    tot_in = (
+        sample.cart_overall_in_tok
+        if (sample and sample.cart_overall_in_tok > 0)
+        else ((sample.cart_local_in_tok + sample.cart_sparks_in_tok) if sample else 0)
+    )
+    tot_out = (
+        sample.cart_overall_out_tok
+        if (sample and sample.cart_overall_out_tok > 0)
+        else ((sample.cart_local_out_tok + sample.cart_sparks_out_tok) if sample else 0)
+    )
     overall_parts = [
+        f"all-time {tot_turns}t" if tot_turns > 0 else "",
         f"pp {ov_pp:.0f}" if ov_pp > 0.0 else "",
         f"tg {ov_tg:.1f}" if ov_tg > 0.0 else "",
         f"e2e {ov_e2e:.1f}" if ov_e2e > 0.0 else "",
         f"tpot {ov_tpot:.1f}ms" if ov_tpot > 0.0 else "",
         f"in {_fmt_tok_short(tot_in)} out {_fmt_tok_short(tot_out)}" if (tot_in or tot_out) else "",
-        f"{tot_turns}t" if tot_turns > 0 else "",
     ]
-    overall_det = " · ".join(p for p in overall_parts if p) or "pp prefill · tg decode · e2e · waiting for turns"
+    overall_det = " · ".join(p for p in overall_parts if p) or "all-time avg · waiting for turns"
     entries.append(("★", "cart avg", ov_e2e, overall_det, "warning" if ov_e2e > 0.0 else "muted"))
 
     scale_max = max([val for _, _, val, _, _ in entries] + [60.0])

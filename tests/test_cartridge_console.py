@@ -1072,3 +1072,47 @@ def test_builtin_dsf_v41_gb10_cartridge_roundtrip_and_tp2_config(tmp_path) -> No
     assert all(visual_cell_width(ln) == 68 for ln in box1)
     assert "DSF-V4.1-1017 x2 (GB10)" in _strip(box0[1])
     assert _strip(box0[2]) != _strip(box1[2])  # long 2nd line marquee-scrolled over time!
+
+
+def test_tui_config_reset_cart_avg_button_and_all_time_cart_avg_display() -> None:
+    """`TUI CONFIGURATIONS` exposes an explicit `↻ RESET CART AVG` action and `★ cart avg` shows all-time totals."""
+    from tanukura_tui.tui_config_view import TuiConfigPanel
+
+    resets: list[int] = []
+    cfg = TuiConfigPanel(on_reset_cart_avg=lambda: resets.append(1))
+    cfg.focused = True
+    fields = cfg._fields()
+    idx = next(i for i, f in enumerate(fields) if f.key == "reset_cart_avg")
+    assert fields[idx].section == "tensor"
+
+    # Resetting appearance defaults must NOT wipe all-time cart throughput averages!
+    cfg.reset_defaults()
+    assert resets == []
+
+    # Pressing Enter on `↻ RESET CART AVG` explicitly triggers the reset callback!
+    cfg.cursor = idx
+    assert cfg.handle_key("enter") == "loaded"
+    assert resets == [1]
+    assert "Reset all-time Cart Throughput" in cfg.status_message
+
+    rendered = "\n".join(_strip(ln) for ln in cfg.render(120, 40))
+    assert "RESET CART AVG" in rendered
+
+    # `★ cart avg` renders cumulative all-time turns & tokens on the TENSOR dashboard!
+    panel = ComputePanel()
+    panel.push(
+        ComputeSample(
+            devices=(ComputeDevice("NVIDIA GeForce RTX 5060 Ti", sm_pct=12, vram_used_gb=8.0, vram_total_gb=16.0),),
+            cart_overall_prefill_tps=1100.0,
+            cart_overall_decode_tps=74.5,
+            cart_overall_e2e_tps=260.0,
+            cart_overall_tpot_ms=13.4,
+            cart_overall_turns=42,
+            cart_overall_in_tok=120_000,
+            cart_overall_out_tok=18_500,
+        )
+    )
+    tensor_txt = "\n".join(_strip(ln) for ln in panel.render(140, 48))
+    assert "cart avg" in tensor_txt
+    assert "all-time 42t" in tensor_txt
+    assert "260.0 t/s" in tensor_txt

@@ -115,9 +115,11 @@ class TuiConfigPanel:
         self,
         *,
         on_change: Callable[[dict[str, Any]], None] | None = None,
+        on_reset_cart_avg: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._on_change = on_change
+        self._on_reset_cart_avg = on_reset_cart_avg
         self._clock = clock
         self.focused: bool = False
         self.cursor: int = 0
@@ -254,6 +256,15 @@ class TuiConfigPanel:
                     bento_id=bid,
                 )
             )
+        fields.append(
+            _ConfigField(
+                "reset_cart_avg",
+                "↻ RESET CART AVG",
+                "action",
+                "clear all-time cart throughput averages",
+                section="tensor",
+            )
+        )
         return fields
 
     def _adjust(self, fld: _ConfigField, delta: int) -> str:
@@ -374,6 +385,15 @@ class TuiConfigPanel:
         reset_tensor_dashboard_layout()
         self._notify("★ Restored default Look, Theme, Wagara & TENSOR Layout")
 
+    def reset_cart_avg(self) -> None:
+        """Explicitly clear the persistent all-time Cart Throughput averages."""
+        if self._on_reset_cart_avg is not None:
+            try:
+                self._on_reset_cart_avg()
+            except Exception:  # noqa: BLE001 - never break the live TUI
+                pass
+        self.status_message = "★ Reset all-time Cart Throughput averages"
+
     def handle_key(self, key: str, data: str = "") -> str | None:
         del data
         k = (key or "").lower()
@@ -413,6 +433,9 @@ class TuiConfigPanel:
         if k in ("enter", "return", " "):
             if cur.key == "reset_defaults":
                 self.reset_defaults()
+                return "loaded"
+            if cur.key == "reset_cart_avg":
+                self.reset_cart_avg()
                 return "loaded"
             if cur.kind in ("cycle", "bool", "tensor_bento"):
                 return self._adjust(cur, 1)
@@ -527,6 +550,11 @@ class TuiConfigPanel:
             selected = self.focused and idx == self.cursor
             ptr = f"{ANSI_BOLD}{red}▸{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if selected else " "
             if fld.section == "tensor":
+                if fld.kind == "action":
+                    tensor_body.append("")
+                    btn = f"{ANSI_BOLD}{red}[ {fld.label} ]{ANSI_NORMAL_INTENSITY}{ANSI_RESET}" if selected else f"{cream}[ {fld.label} ]{ANSI_RESET}"
+                    tensor_body.append(_pad(f"{ptr} {btn}  {muted}{fld.value_text}{ANSI_RESET}", inner_w))
+                    continue
                 lbl_sgr = f"{ANSI_BOLD}{cream}" if selected else muted
                 lbl = f"{lbl_sgr}{fld.label:<{tensor_lbl_w}}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
                 vs = ok if fld.value_text == "ON" else muted
