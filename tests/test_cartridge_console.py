@@ -1028,3 +1028,32 @@ def test_shippo_rain_occasionally_prints_expanding_tanuki_water_droplet() -> Non
     finally:
         anim.reset()
         set_wave_animation_enabled(prev_enabled)
+
+
+def test_builtin_dsf_v41_gb10_cartridge_roundtrip_and_tp2_config(tmp_path) -> None:
+    """`DSF-V4.1-1017 x2 (GB10)` preserves exact title, targets spark-tp2 TensorFold :8888, and round-trips TOML."""
+    from tanukura_tui.cartridge import builtin_dsf_v41_gb10, cartridge_from_toml, cartridge_to_toml
+
+    spec = builtin_dsf_v41_gb10()
+    assert spec.name == "DSF-V4.1-1017 x2 (GB10)"
+    assert spec.cart_id == "dsf-v4-1-1017-x2-gb10"
+    assert spec.workflow == "tp-cluster"
+    assert len(spec.roles) == 1
+    role = spec.roles[0]
+    assert role.model == "DeepSeek-V4.1-Flash-1017"
+    assert role.target == "spark-tp2"
+    assert role.engine == "tensorfold"
+    assert role.endpoint == "http://192.168.1.149:8888/v1"
+    assert role.context_length == 131072
+    assert spec.safety.preserve_warm_cluster is True
+    assert len(spec.cheat_codes) >= 2
+
+    parsed = cartridge_from_toml(cartridge_to_toml(spec))
+    assert parsed.name == "DSF-V4.1-1017 x2 (GB10)"
+    assert parsed.workflow == "tp-cluster"
+    assert parsed.roles[0].endpoint == "http://192.168.1.149:8888/v1"
+
+    lib = CartridgeLibrary(tmp_path)
+    lib.save(spec)
+    reloaded = CartridgeLibrary(tmp_path).get(spec.cart_id)
+    assert reloaded is not None and reloaded.name == "DSF-V4.1-1017 x2 (GB10)"

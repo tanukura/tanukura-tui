@@ -54,6 +54,7 @@ __all__ = [
     "ModelPipelinePlan",
     "ModelResolutionItem",
     "builtin_comfyui_cheat_codes",
+    "builtin_dsf_v41_gb10_cheat_codes",
     "builtin_forma_cheat_codes",
     "builtin_samurai_cheat_codes",
     "comfyui_local_agent_interface",
@@ -66,6 +67,7 @@ __all__ = [
     "parse_comfyui_workflow_json",
     "placement_preset",
     "samurai_bridge_agent_interface",
+    "sparks_tp2_agent_interface",
     "search_cheat_codes",
     "sort_cheat_codes",
 ]
@@ -566,6 +568,18 @@ def samurai_bridge_agent_interface() -> CheatAgentInterface:
     )
 
 
+def sparks_tp2_agent_interface() -> CheatAgentInterface:
+    """Direct OpenAI-compatible TensorFold TP2 endpoint on the dual-GB10 Sparks (`hot-stuff-aa24` + `stud-muffin-c82a`)."""
+    return CheatAgentInterface(
+        protocol="openai-http",
+        scope="local-lan",
+        api_base="http://192.168.1.149:8888/v1",
+        endpoints=("POST /v1/chat/completions", "GET /v1/models", "GET /health", "GET /metrics"),
+        auth_mode="none-local",
+        callers="host-pc,code-puppy,spark-a,spark-b,local-agents",
+    )
+
+
 @dataclass(frozen=True)
 class CheatCode:
     """One ROM Genie template ("Cheat Code") bound to a Cartridge."""
@@ -898,6 +912,43 @@ def builtin_samurai_cheat_codes() -> tuple[CheatCode, ...]:
     )
 
 
+def builtin_dsf_v41_gb10_cheat_codes() -> tuple[CheatCode, ...]:
+    """Built-in ROM Genie profiles for `DSF-V4.1-1017 x2 (GB10)` direct TensorFold TP2 on both Sparks."""
+    iface = sparks_tp2_agent_interface()
+    plc = placement_preset("sparks-tp")
+    model_dep = (
+        CheatModelDep(
+            "DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw",
+            "hf_hub",
+            size_gb=197.0,
+        ),
+    )
+    return (
+        CheatCode(
+            code="1017-F457",
+            name="Direct TP2 Fast Coding (No-Think)",
+            group="Coding",
+            template_id="dsf_v41_tp2_fast_coding",
+            description="Direct dual-GB10 TensorFold TP2 (128k ctx) with thinking disabled for fast tool-calling.",
+            models=model_dep,
+            settings=(("tp_size", "2"), ("enable_thinking", "false"), ("context_length", "131072")),
+            placement=plc,
+            agent_interface=iface,
+        ),
+        CheatCode(
+            code="1017-D33P",
+            name="Direct TP2 Deep Reasoning",
+            group="Reasoning",
+            template_id="dsf_v41_tp2_deep_reasoning",
+            description="Direct dual-GB10 TensorFold TP2 (128k ctx) with DeepSeek reasoning tokens enabled.",
+            models=model_dep,
+            settings=(("tp_size", "2"), ("enable_thinking", "true"), ("context_length", "131072")),
+            placement=plc,
+            agent_interface=iface,
+        ),
+    )
+
+
 def default_cheat_codes_for_application(application: str, *, cart_id: str = "") -> tuple[CheatCode, ...]:
     """Return built-in ROM Genie Cheat Codes matching an application or built-in cartridge."""
     app = (application or "").strip().lower()
@@ -908,6 +959,8 @@ def default_cheat_codes_for_application(application: str, *, cart_id: str = "") 
         return builtin_forma_cheat_codes()
     if cid == "samurai-katana":
         return builtin_samurai_cheat_codes()
+    if cid == "dsf-v4-1-1017-x2-gb10":
+        return builtin_dsf_v41_gb10_cheat_codes()
     return ()
 
 

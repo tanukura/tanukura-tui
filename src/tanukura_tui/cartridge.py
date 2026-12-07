@@ -41,6 +41,7 @@ from tanukura_tui.rom_genie import (
     CheatModelDep,
     HostModelAudit,
     builtin_comfyui_cheat_codes,
+    builtin_dsf_v41_gb10_cheat_codes,
     builtin_forma_cheat_codes,
     builtin_samurai_cheat_codes,
     default_cheat_codes_for_application,
@@ -108,6 +109,7 @@ __all__ = [
     "CheatComputePlacement",
     "CheatModelDep",
     "HostModelAudit",
+    "builtin_dsf_v41_gb10",
     "builtin_easel_comfyui",
     "builtin_forma_forge",
     "builtin_samurai_katana",
@@ -224,7 +226,8 @@ class CartridgeSpec:
     active_cheat_code: str = ""
 
     def __post_init__(self) -> None:
-        title = (self.name or "CUSTOM-CART").strip().upper()
+        raw_title = (self.name or "").strip()
+        title = raw_title if raw_title else "CUSTOM-CART"
         object.__setattr__(self, "name", title)
         raw_wf = str(self.workflow or "3-tier-hybrid").strip().lower()
         app = str(self.application or "").strip().lower()
@@ -575,6 +578,51 @@ def builtin_forma_forge() -> CartridgeSpec:
         safety=CartridgeSafety(
             preserve_warm_cluster=True,
             vram_margin_gb=2.0,
+        ),
+        cheat_codes=codes,
+        active_cheat_code=codes[0].code,
+        builtin=True,
+    )
+
+
+def builtin_dsf_v41_gb10() -> CartridgeSpec:
+    """Built-in direct dual-GB10 Sparks TensorFold TP2 cartridge (`DSF-V4.1-1017 x2 (GB10)`).
+
+    Routes directly to the warm TensorFold TP=2 cluster across `hot-stuff-aa24` (rank 0, head `:8888`)
+    and `stud-muffin-c82a` (rank 1) over 200GbE ConnectX-7 — bypassing the local 5060 Ti executor and
+    local 3-tier bridge when you want straight DeepSeek-V4.1-Flash-1017 inference.
+    """
+    codes = builtin_dsf_v41_gb10_cheat_codes()
+    return CartridgeSpec(
+        name="DSF-V4.1-1017 x2 (GB10)",
+        cart_id="dsf-v4-1-1017-x2-gb10",
+        workflow="tp-cluster",
+        application="",
+        description="Direct DeepSeek-V4.1-Flash-1017 EXL3 TensorFold TP2 across both GB10 Sparks (hot-stuff-aa24 + stud-muffin-c82a).",
+        shell_color="amber",
+        roles=(
+            CartridgeRole(
+                role="primary",
+                model="DeepSeek-V4.1-Flash-1017",
+                target="spark-tp2",
+                engine="tensorfold",
+                endpoint="http://192.168.1.149:8888/v1",
+                context_length=131072,
+                max_tokens=4096,
+                concurrency=4,
+                thinking=False,
+                structured_output=False,
+                extra_params=(
+                    ("tp_size", "2"),
+                    ("members", "spark-a,spark-b"),
+                    ("model_key", "dsv41-1017-exl3"),
+                    ("enable_thinking", "false"),
+                ),
+            ),
+        ),
+        safety=CartridgeSafety(
+            preserve_warm_cluster=True,
+            vram_margin_gb=1.5,
         ),
         cheat_codes=codes,
         active_cheat_code=codes[0].code,
