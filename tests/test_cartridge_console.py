@@ -1475,3 +1475,38 @@ def test_generated_output_viewer_truecolor_braille_gallery_and_controls(tmp_path
     assert deck.output_viewer.visible is True
 
 
+def test_console_deck_state_change_callback_and_snapshot_lifecycle(tmp_path) -> None:
+    """`on_state_change` fires on insert/boot/cheat/shutdown/eject and exposes accurate `deck_state_dict()`."""
+    from tanukura_tui.cartridge import builtin_easel_comfyui
+
+    lib = CartridgeLibrary(tmp_path)
+    comfy = builtin_easel_comfyui()
+    lib.save(comfy)
+
+    snapshots: list[dict] = []
+    deck = ConsoleDeckState(library=lib, on_state_change=lambda d: snapshots.append(d.deck_state_dict()))
+
+    assert deck.deck_state_dict()["power_state"] == "empty"
+    deck.insert(comfy)
+    assert snapshots[-1]["seated"] is True
+    assert snapshots[-1]["cart_id"] == comfy.cart_id
+    assert snapshots[-1]["power_state"] == "seated_off"
+
+    deck.boot()
+    assert snapshots[-1]["power_state"] == "online"
+    assert snapshots[-1]["booted"] is True
+
+    if len(comfy.cheat_codes) >= 2:
+        deck.select_cheat_code(comfy.cheat_codes[1].code)
+        assert snapshots[-1]["active_cheat_code"] == comfy.cheat_codes[1].code
+
+    deck.shutdown()
+    assert snapshots[-1]["power_state"] == "seated_off"
+    assert snapshots[-1]["booted"] is False
+
+    deck.eject()
+    assert snapshots[-1]["seated"] is False
+    assert snapshots[-1]["power_state"] == "empty"
+
+
+

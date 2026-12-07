@@ -121,6 +121,7 @@ class ConsoleDeckState:
         on_resolve_models: Callable[[CartridgeSpec, CheatCode], ModelPipelinePlan] | None = None,
         on_start_download: Callable[[CartridgeSpec, CheatCode, ModelDownloadJob], None] | None = None,
         on_open_output_file: Callable[[str], None] | None = None,
+        on_state_change: Callable[[ConsoleDeckState], None] | None = None,
     ) -> None:
         self.library = library if library is not None else CartridgeLibrary()
         self._clock = clock
@@ -131,6 +132,7 @@ class ConsoleDeckState:
         self._on_resolve_models = on_resolve_models
         self._on_start_download = on_start_download
         self._on_open_output_file = on_open_output_file
+        self._on_state_change = on_state_change
 
         self.inserted: CartridgeSpec | None = None
         self.inserted_at: float = 0.0
@@ -180,6 +182,45 @@ class ConsoleDeckState:
     def active_cheat(self) -> CheatCode | None:
         return self.inserted.active_cheat if self.inserted is not None else None
 
+    def deck_state_dict(self) -> dict[str, Any]:
+        """Machine-readable snapshot of the live TTS Console Deck for agents & MCP tools."""
+        spec = self.inserted
+        cheat = spec.active_cheat if spec is not None else None
+        if spec is None:
+            power = "empty"
+        elif self.booted:
+            power = "online"
+        elif self.booting:
+            power = "booting"
+        else:
+            power = "seated_off"
+        return {
+            "seated": spec is not None,
+            "power_state": power,
+            "booted": bool(self.booted),
+            "booting": bool(self.booting),
+            "led_state": self.led_state,
+            "status_line": self.status_line,
+            "cart_id": spec.cart_id if spec is not None else "",
+            "cart_name": spec.name if spec is not None else "",
+            "workflow": spec.workflow if spec is not None else "",
+            "application": spec.application if spec is not None else "",
+            "active_cheat_code": cheat.code if cheat is not None else "",
+            "active_cheat_name": cheat.name if cheat is not None else "",
+            "active_cheat_group": cheat.group if cheat is not None else "",
+            "active_template_id": cheat.template_id if cheat is not None else "",
+            "api_base": (cheat.agent_interface.api_base if (cheat is not None and cheat.agent_interface) else ""),
+            "host_warnings": list(self.host_warnings),
+        }
+
+    def _notify_state_change(self) -> None:
+        cb = self._on_state_change
+        if cb is not None:
+            try:
+                cb(self)
+            except Exception:  # noqa: BLE001
+                pass
+
     # -- cartridge lifecycle --------------------------------------------------
     def slide_progress(self, now_ts: float | None = None) -> float:
         """0.0 (entering top) -> 1.0 (fully seated into the ROM Genie bay)."""
@@ -213,6 +254,7 @@ class ConsoleDeckState:
         self.cheat_status = ""
         self._dismissed_manifest_key = None
         self.check_active_manifest(force=False)
+        self._notify_state_change()
 
     # -- manifest audit & interactive download workflow ----------------------
     def check_active_manifest(
@@ -420,6 +462,7 @@ class ConsoleDeckState:
         if self.download_job is not None and not self.download_job.is_active:
             self.download_job = None
         self._dismissed_manifest_key = None
+        self._notify_state_change()
         return True
 
     def boot(self) -> bool:
@@ -431,6 +474,7 @@ class ConsoleDeckState:
         self.booting = True
         self.led_state = "ready"
         self.status_line = f"Booting {spec.name}..."
+        self._notify_state_change()
         if self._on_boot is not None:
             self._on_boot(spec, self)
         else:
@@ -446,10 +490,12 @@ class ConsoleDeckState:
         self.booting = False
         self.led_state = "ready"
         self.status_line = f"Shutting down {spec.name} local services..."
+        self._notify_state_change()
         if self._on_shutdown is not None:
             self._on_shutdown(spec, self)
         else:
             self.status_line = f"{spec.name} powered down · ready"
+            self._notify_state_change()
         return True
 
     def set_boot_result(self, booted: bool, led_state: str, message: str) -> None:
@@ -458,6 +504,7 @@ class ConsoleDeckState:
         self.booted = bool(booted)
         self.led_state = led_state if led_state in DEVICE_LED_HEX else ("ok" if booted else "crit")
         self.status_line = str(message)
+        self._notify_state_change()
 
     def select_cheat_code(self, code: str) -> CheatCode | None:
         """Activate one Cheat Code on the seated cart, persist it, and hot-swap if already booted."""
@@ -483,6 +530,7 @@ class ConsoleDeckState:
             self.status_line = f"{updated.name} · Cheat {target.code} armed"
         self._dismissed_manifest_key = None
         self.check_active_manifest(spec=updated, cheat=target, force=False)
+        self._notify_state_change()
         return target
 
     def create_cheat_code(self, name: str, *, group: str = "Custom") -> CheatCode | None:
@@ -502,6 +550,7 @@ class ConsoleDeckState:
             self._on_cheat_swap(updated, created, self)
         else:
             self.status_line = f"Minted Cheat {created.code} · {created.name}"
+        self._notify_state_change()
         return created
 
     def available_cheat_groups(self) -> list[str]:
