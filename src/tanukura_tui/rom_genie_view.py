@@ -910,14 +910,19 @@ class RomGeniePanel:
         code_w = 9    # "XXXX-XXXX"
         gap = 2
         max_grp_w = max((visual_cell_width(f"[{c.group}]") for c in all_codes), default=9)
-        if inner_w >= 84:
+        max_plc_w = max((visual_cell_width(c.placement.label) for c in all_codes), default=19)
+        if inner_w >= 124:
             grp_w = min(20, max(10, max_grp_w))
             vram_w = 7   # " 14G · " or 7 spaces when <1G
-            plc_w = 16   # "5060 Ti (16G)" / "Spark A (128G)"
+            plc_w = min(24, max(20, max_plc_w + 1))
+        elif inner_w >= 90:
+            grp_w = min(20, max(10, max_grp_w))
+            vram_w = 7
+            plc_w = max(20, min(22, max_plc_w + 1))
         elif inner_w >= 64:
             grp_w = min(14, max(10, max_grp_w))
             vram_w = 7
-            plc_w = 14
+            plc_w = 16
         else:
             grp_w = min(12, max(8, max_grp_w))
             vram_w = 0
@@ -931,19 +936,19 @@ class RomGeniePanel:
                 return f"{alias} (+{len(c.models) - 1})"
             return alias
 
-        max_model_w = min(28, max(5, max((visual_cell_width(_model_label(c)) for c in all_codes), default=5)))
+        max_model_w = min(26, max(5, max((visual_cell_width(_model_label(c)) for c in all_codes), default=5)))
         fixed_w = prefix_w + code_w + gap + grp_w + gap + (gap + vram_w + plc_w if plc_w else 0)
         rem_w = max(10, inner_w - fixed_w)
         if rem_w >= 40 + gap + min(10, max_model_w):
-            # Target 40-char NAME rail; collapse MODEL snugly to the widest AKA present.
-            name_w = 40
-            model_w = min(max_model_w, rem_w - gap - name_w)
+            # Collapse MODEL snugly to the widest AKA present and give NAME (>=40) the slack so MODEL/VRAM/PLACEMENT sit flush right.
+            model_w = min(max_model_w, rem_w - gap - 40)
+            name_w = max(40, rem_w - gap - model_w)
         elif rem_w >= 28:
             model_w = min(max_model_w, max(10, (rem_w - gap) // 3))
-            name_w = min(40, max(14, rem_w - gap - model_w))
+            name_w = max(14, rem_w - gap - model_w)
         else:
             model_w = 0
-            name_w = min(40, rem_w)
+            name_w = rem_w
 
         hdr_parts = [
             " " * prefix_w,

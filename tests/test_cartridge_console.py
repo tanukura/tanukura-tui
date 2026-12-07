@@ -942,9 +942,10 @@ def test_audit_bento_fixed_26_tall_double_catalog_height_and_name_marquee(tmp_pa
         cat_top_ln = lines_tall[cat_top]
         assert (len(cat_top_ln) - len(cat_top_ln.lstrip())) < (len(ws_top) - len(ws_top.lstrip()))
         hdr_idx = next(i for i, ln in enumerate(lines_tall) if "CODE" in ln and "MODEL" in ln and "PLACEMENT" in ln)
-        # NAME column is 40 chars wide (+2 gap = 42), and MODEL uses concise AKAs collapsed to widest needed
-        assert lines_tall[hdr_idx].index("MODEL") - lines_tall[hdr_idx].index("NAME") == 42
-        assert lines_tall[hdr_idx].index("VRAM") - lines_tall[hdr_idx].index("MODEL") <= 30
+        # NAME column is >=40 chars wide (pushing MODEL right), MODEL collapses snugly, and PLACEMENT fits full labels (>=20 chars)
+        assert lines_tall[hdr_idx].index("MODEL") - lines_tall[hdr_idx].index("NAME") >= 42
+        assert lines_tall[hdr_idx].index("VRAM") - lines_tall[hdr_idx].index("MODEL") <= 28
+        assert (len(lines_tall[hdr_idx].rstrip()) - lines_tall[hdr_idx].index("PLACEMENT")) >= 20
         # Tall catalog shows >=24 cheat rows (double the old ~12-row cap!)
         data_rows = [ln for ln in lines_tall[hdr_idx + 2 :] if "[" in ln and "]" in ln and "-" in ln]
         assert len(data_rows) >= 24
