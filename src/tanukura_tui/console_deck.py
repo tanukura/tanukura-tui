@@ -32,6 +32,8 @@ from tanukura_tui.cartridge import (
 from tanukura_tui.engine import truncate_ansi_cells
 from tanukura_tui.rom_genie import (
     CheatCode,
+    ModelDownloadJob,
+    ModelPipelinePlan,
     group_cheat_codes,
     search_cheat_codes,
 )
@@ -84,6 +86,7 @@ __all__ = [
     "render_cheat_browser",
     "render_console_deck",
     "render_console_menu",
+    "render_model_download_bento",
     "render_template_preview_bento",
 ]
 
@@ -112,6 +115,8 @@ class ConsoleDeckState:
         on_shutdown: Callable[[CartridgeSpec, ConsoleDeckState], None] | None = None,
         on_open_emulator: Callable[[], None] | None = None,
         on_cheat_swap: Callable[[CartridgeSpec, CheatCode, ConsoleDeckState], None] | None = None,
+        on_resolve_models: Callable[[CartridgeSpec, CheatCode], ModelPipelinePlan] | None = None,
+        on_start_download: Callable[[CartridgeSpec, CheatCode, ModelDownloadJob], None] | None = None,
     ) -> None:
         self.library = library if library is not None else CartridgeLibrary()
         self._clock = clock
@@ -119,6 +124,8 @@ class ConsoleDeckState:
         self._on_shutdown = on_shutdown
         self._on_open_emulator = on_open_emulator
         self._on_cheat_swap = on_cheat_swap
+        self._on_resolve_models = on_resolve_models
+        self._on_start_download = on_start_download
 
         self.inserted: CartridgeSpec | None = None
         self.inserted_at: float = 0.0
@@ -147,6 +154,10 @@ class ConsoleDeckState:
         self.cheat_draft_name: str = ""
         self.cheat_status: str = ""
         self.host_warnings: tuple[str, ...] = ()
+
+        # Live interactive manifest prompt & download workflow (shared across TTS and ROM GENIE tabs)
+        self.download_job: ModelDownloadJob | None = None
+        self._dismissed_manifest_key: tuple[str, str] | None = None
 
     # -- backwards-compatible property alias (fixes prior status_note AttributeError!) --
     @property
@@ -192,6 +203,125 @@ class ConsoleDeckState:
         self.cheat_index = 0
         self.cheat_scroll = 0
         self.cheat_status = ""
+        self._dismissed_manifest_key = None
+        self.check_active_manifest(force=False)
+
+    # -- manifest audit & interactive download workflow ----------------------
+    def check_active_manifest(
+        self,
+        *,
+        spec: CartridgeSpec | None = None,
+        cheat: CheatCode | None = None,
+        force: bool = False,
+    ) -> ModelDownloadJob | None:
+        """Audit the active ROM/template manifest, auto-link vault hits, and prompt to download any missing tensors."""
+        cart = spec if spec is not None else self.inserted
+        active = cheat if cheat is not None else (cart.active_cheat if cart is not None else None)
+        if cart is None or active is None or self._on_resolve_models is None:
+            return None
+        # Only auto-prompt file downloads for application carts that declare file model deps (e.g. ComfyUI).
+        if not force and cart.application != "comfyui":
+            return None
+        # Never clobber an actively running download job.
+        if self.download_job is not None and self.download_job.is_active:
+            return self.download_job
+        key = (cart.cart_id, active.code)
+        if not force and self._dismissed_manifest_key == key:
+            return None
+        try:
+            plan = self._on_resolve_models(cart, active)
+        except Exception:  # noqa: BLE001
+            return None
+        if plan is None:
+            return None
+        if plan.missing_items:
+            job = ModelDownloadJob.from_plan(cart.cart_id, cart.name, active.code, active.name, plan)
+            self.download_job = job
+            return job
+        # All manifest files are linked & ready — clear any stale prompt for this cart/cheat.
+        if self.download_job is not None and not self.download_job.is_active:
+            self.download_job = None
+        return None
+
+    def start_download_job(
+        self,
+        *,
+        spec: CartridgeSpec | None = None,
+        cheat: CheatCode | None = None,
+    ) -> bool:
+        """Begin (or retry) downloading the missing tensors in `self.download_job`."""
+        job = self.download_job
+        if job is None:
+            return False
+        cart = spec if spec is not None else (self.inserted if (self.inserted and self.inserted.cart_id == job.cart_id) else self.library.get(job.cart_id))
+        if cart is None:
+            return False
+        active = cheat if cheat is not None else (cart.cheat_by_code(job.cheat_code) or cart.active_cheat)
+        if active is None:
+            return False
+        if self._on_start_download is None:
+            return False
+        job.begin_download()
+        self._on_start_download(cart, active, job)
+        return True
+
+    def dismiss_download_job(self) -> bool:
+        """Dismiss a confirmation prompt or finished banner (cancels first if still active)."""
+        job = self.download_job
+        if job is None:
+            return False
+        if job.is_active:
+            job.cancel()
+            return True
+        if job.is_prompting:
+            self._dismissed_manifest_key = (job.cart_id, job.cheat_code)
+        self.download_job = None
+        return True
+
+    @staticmethod
+    def _norm_action_key(key: str, data: str = "") -> str:
+        k = (key or "").lower()
+        if k in ("char", "text", "key") and data:
+            return data.lower()
+        if k == "space":
+            return " "
+        return k
+
+    def handle_download_key(self, key: str, data: str = "", *, allow_enter_confirm: bool = False) -> str | None:
+        """Handle `[Y]` download, `[N/Esc]` skip/dismiss, `[P/Space]` pause/resume, `[R]` resume/retry, `[C]` cancel."""
+        job = self.download_job
+        if job is None:
+            return None
+        k = self._norm_action_key(key, data)
+
+        if job.stage == "confirm":
+            if k == "y" or (allow_enter_confirm and k in ("enter", "return")):
+                return "download-start" if self.start_download_job() else "noop"
+            if k in ("n", "escape", "esc"):
+                self.dismiss_download_job()
+                self.cheat_status = "Download skipped — press [D] anytime to download missing models"
+                return "download-dismiss"
+            return None
+
+        if job.is_active:
+            if k in ("p", " "):
+                res = job.toggle_pause()
+                return f"download-{res}" if res != "noop" else "noop"
+            if k == "r" and job.is_paused:
+                return "download-resumed" if job.resume() else "noop"
+            if k in ("c", "escape", "esc"):
+                return "download-cancel" if job.cancel() else "noop"
+            return None
+
+        if job.is_terminal:
+            if k == "r" and job.stage in ("cancelled", "failed"):
+                return "download-start" if self.start_download_job() else "noop"
+            if k in ("x", "escape", "esc", "n") or (allow_enter_confirm and k in ("enter", "return")):
+                self.dismiss_download_job()
+                return "download-dismiss"
+            return None
+
+        return None
 
     def cycle_cartridge(self, delta: int) -> CartridgeSpec | None:
         """Cycle directly to the previous/next saved cartridge and slide it into the ROM Genie bay."""
@@ -235,6 +365,9 @@ class ConsoleDeckState:
         self.focus_zone = "menu"
         self.main_index = 0
         self.cheat_status = ""
+        if self.download_job is not None and not self.download_job.is_active:
+            self.download_job = None
+        self._dismissed_manifest_key = None
         return True
 
     def boot(self) -> bool:
@@ -296,6 +429,8 @@ class ConsoleDeckState:
                 self.status_line = f"HOT-SWAP ✓ {target.code} · {target.name}"
         else:
             self.status_line = f"{updated.name} · Cheat {target.code} armed"
+        self._dismissed_manifest_key = None
+        self.check_active_manifest(spec=updated, cheat=target, force=False)
         return target
 
     def create_cheat_code(self, name: str, *, group: str = "Custom") -> CheatCode | None:
@@ -444,6 +579,16 @@ class ConsoleDeckState:
                 return "edit"
             return "noop"
 
+        if not self.cheat_search_active and not self.cheat_creating:
+            dl_act = self.handle_download_key(key, data, allow_enter_confirm=False)
+            if dl_act is not None:
+                return dl_act
+            nk = self._norm_action_key(key, data)
+            if nk == "d" and self.inserted is not None and self.download_job is None and self.host_warnings:
+                self._dismissed_manifest_key = None
+                if self.check_active_manifest(force=True) is not None:
+                    return "select"
+
         if k in ("alt-f", "alt+f", "m-f", "meta+f", "\x1bf"):
             items = self.filtered_cheats()
             if 0 <= self.cheat_index < len(items):
@@ -523,6 +668,15 @@ class ConsoleDeckState:
             return self._handle_cheats_key(key, data)
 
         k = (key or "").lower()
+        dl_act = self.handle_download_key(key, data, allow_enter_confirm=False)
+        if dl_act is not None:
+            return dl_act
+        nk = self._norm_action_key(key, data)
+        if nk == "d" and self.inserted is not None and self.download_job is None and self.host_warnings:
+            self._dismissed_manifest_key = None
+            if self.check_active_manifest(force=True) is not None:
+                return "select"
+
         if k in ("escape", "esc"):
             if self.menu_view == "cartridges":
                 self.menu_view = "main"
@@ -1278,6 +1432,216 @@ def render_active_cart_callout(
     return _bento_box("機", "ACTIVE CARTRIDGE · ROM GENIE", [row1, row2], box_w, active=state.booted)
 
 
+def _fmt_dl_bytes(n: int) -> str:
+    val = float(max(0, int(n)))
+    if val >= 1024**3:
+        return f"{val / (1024**3):.2f} GB"
+    if val >= 1024**2:
+        return f"{val / (1024**2):.1f} MB"
+    if val >= 1024:
+        return f"{val / 1024:.0f} KB"
+    return f"{int(val)} B"
+
+
+def _fmt_dl_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "--:--"
+    sec = int(round(seconds))
+    mins, rem = divmod(sec, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs:d}:{mins:02d}:{rem:02d}"
+    return f"{mins:02d}:{rem:02d}"
+
+
+def _progress_bar(pct: float, bar_w: int, fill_sgr: str, track_sgr: str) -> str:
+    w = max(8, int(bar_w))
+    clamped = max(0.0, min(100.0, float(pct)))
+    filled = int(round((clamped / 100.0) * w))
+    return f"{fill_sgr}{'█' * filled}{track_sgr}{'░' * (w - filled)}{ANSI_RESET}"
+
+
+def render_model_download_bento(
+    job: ModelDownloadJob,
+    box_w: int,
+    *,
+    active: bool = True,
+) -> list[str]:
+    """Render the interactive Model Manifest Prompt & Live Download Workflow (`%`, Pause/Resume, Cancel)."""
+    inner_w = max(24, int(box_w) - 4)
+    theme = get_active_theme()
+    cream = fg_hex(theme.cream)
+    red = fg_hex(theme.primary)
+    blue = fg_hex(_CHEAT_BLUE_HEX)
+    muted = default_role_sgr("muted")
+    ok = default_role_sgr("ok")
+    warn = default_role_sgr("warn")
+    crit = default_role_sgr("crit")
+
+    snap = job.snapshot()
+    stage = str(snap["stage"])
+    files = snap["files"]
+    overall_pct = float(snap["overall_percent"])
+    file_pct = float(snap["file_percent"])
+    speed_mb = float(snap["speed_mb_s"])
+    eta_s = snap["eta_seconds"]
+    active_file = snap["active_file"]
+    done_dl = int(snap["done_dl_files"])
+    total_dl = int(snap["total_dl_files"])
+    ready_n = int(snap["ready_total"])
+    missing_n = int(snap["missing_total"])
+    vault_label = job.plan.vault_root or r"F:\MODELS"
+
+    body: list[str] = []
+
+    if stage == "confirm":
+        req_gb = job.plan.required_download_gb
+        req_str = f"~{req_gb:.2f} GB" if req_gb > 0 else "size fetched from HF"
+        body.append(
+            _pad(
+                f"{ANSI_BOLD}{warn}⚠ MISSING TENSORS DETECTED{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
+                f"{ANSI_BOLD}{blue}{job.cheat_code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET} {cream}{job.cheat_name}{ANSI_RESET}  "
+                f"{muted}({ready_n}/{len(files)} ready · {missing_n} missing · {req_str}){ANSI_RESET}",
+                inner_w,
+            )
+        )
+        vault_line = (
+            f"{ok}✓ FITS{ANSI_RESET} {muted}in {cream}{vault_label}{muted} "
+            f"({job.plan.vault_free_gb:.1f} GB free · +{job.plan.headroom_gb:.0f} GB safety buffer · cipher-crest SHA-256){ANSI_RESET}"
+        )
+        body.append(_pad(vault_line, inner_w))
+    elif stage == "insufficient_space":
+        body.append(
+            _pad(
+                f"{ANSI_BOLD}{crit}⚠ INSUFFICIENT DISK SPACE{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  "
+                f"{cream}{job.plan.summary}{ANSI_RESET}",
+                inner_w,
+            )
+        )
+    elif stage in ("queued", "downloading", "paused", "verifying"):
+        bar_w = max(14, min(36, inner_w // 3))
+        if stage == "paused":
+            bar_sgr = warn
+            state_lbl = f"{ANSI_BOLD}{warn}⏸ PAUSED{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+        elif stage == "verifying":
+            bar_sgr = blue
+            state_lbl = f"{ANSI_BOLD}{blue}⛨ VERIFYING SHA-256{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+        else:
+            bar_sgr = ok
+            state_lbl = f"{ANSI_BOLD}{ok}⬇ DOWNLOADING{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+
+        cur_name = active_file.dep.rel_path if active_file is not None else job.cheat_name
+        file_bar = _progress_bar(file_pct, bar_w, bar_sgr, muted)
+        if active_file is not None and active_file.bytes_total > 0:
+            bytes_part = f"{_fmt_dl_bytes(active_file.bytes_done)} / {_fmt_dl_bytes(active_file.bytes_total)}"
+        elif active_file is not None and active_file.bytes_done > 0:
+            bytes_part = _fmt_dl_bytes(active_file.bytes_done)
+        else:
+            bytes_part = "connecting…"
+        spd_part = f" · {speed_mb:.1f} MB/s · ETA {_fmt_dl_eta(eta_s)}" if (stage == "downloading" and speed_mb > 0.05) else ""
+        body.append(_pad(f"{state_lbl}  {cream}{cur_name}{ANSI_RESET}", inner_w))
+        body.append(
+            _pad(
+                f"{muted}FILE  {ANSI_RESET}[{file_bar}] {ANSI_BOLD}{cream}{file_pct:5.1f}%{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
+                f"{muted}· {bytes_part}{spd_part}{ANSI_RESET}",
+                inner_w,
+            )
+        )
+        tot_bar = _progress_bar(overall_pct, bar_w, blue if stage != "paused" else warn, muted)
+        cur_num = min(total_dl, done_dl + (1 if stage in ("downloading", "paused", "verifying") else 0))
+        body.append(
+            _pad(
+                f"{muted}TOTAL {ANSI_RESET}[{tot_bar}] {ANSI_BOLD}{cream}{overall_pct:5.1f}%{ANSI_NORMAL_INTENSITY}{ANSI_RESET} "
+                f"{muted}· file {cur_num}/{max(1, total_dl)} · vault {vault_label}{ANSI_RESET}",
+                inner_w,
+            )
+        )
+    elif stage == "completed":
+        body.append(_pad(f"{ANSI_BOLD}{ok}{snap['detail'] or '★ All manifest models verified & hard-linked'}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+    elif stage == "cancelled":
+        body.append(_pad(f"{ANSI_BOLD}{warn}{snap['detail'] or '✕ Download cancelled'}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+    else:
+        body.append(_pad(f"{ANSI_BOLD}{crit}{snap['detail'] or '⚠ Download failed'}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}", inner_w))
+
+    # Per-file manifest list (prioritize active / missing files when > 5)
+    body.append(_pad(f"{muted}{'─' * inner_w}{ANSI_RESET}", inner_w))
+    if len(files) <= 5:
+        shown = list(files)
+        omitted = 0
+    else:
+        prio = [f for f in files if not f.is_ready]
+        rest = [f for f in files if f.is_ready]
+        shown = (prio + rest)[:5]
+        omitted = max(0, len(files) - len(shown))
+
+    name_col_w = max(20, min(52, inner_w - 30))
+    for fp in shown:
+        if fp.is_ready:
+            glyph, st_sgr = "✓", ok
+            st_txt = fp.message or "linked"
+        elif fp.status == "downloading":
+            glyph, st_sgr = "⬇", blue
+            st_txt = f"{fp.percent:5.1f}% ({_fmt_dl_bytes(fp.bytes_done)}/{_fmt_dl_bytes(fp.bytes_total)})" if fp.bytes_total > 0 else "downloading…"
+        elif fp.status == "paused":
+            glyph, st_sgr = "⏸", warn
+            st_txt = f"paused at {fp.percent:5.1f}%"
+        elif fp.status == "verifying":
+            glyph, st_sgr = "⛨", blue
+            st_txt = "verifying SHA-256…"
+        elif fp.status in ("missing", "queued"):
+            glyph, st_sgr = "○", warn
+            sz_lbl = f"~{_fmt_dl_bytes(fp.bytes_total)} · " if fp.bytes_total > 0 else ""
+            st_txt = f"{sz_lbl}{'queued' if fp.status == 'queued' else 'MISSING'}"
+        else:
+            glyph, st_sgr = "✕", crit
+            st_txt = fp.message or fp.status
+
+        rel = fp.dep.rel_path
+        if visual_cell_width(rel) > name_col_w:
+            rel = truncate_ansi_cells(rel, max(1, name_col_w - 1)) + "…"
+        pad_gap = " " * max(1, name_col_w - visual_cell_width(rel) + 2)
+        body.append(_pad(f"  {st_sgr}{glyph}{ANSI_RESET} {cream}{rel}{ANSI_RESET}{pad_gap}{st_sgr}{st_txt}{ANSI_RESET}", inner_w))
+    if omitted > 0:
+        body.append(_pad(f"  {muted}… +{omitted} more manifest model(s) ready{ANSI_RESET}", inner_w))
+
+    # Interactive control bar
+    body.append(_pad(f"{muted}{'─' * inner_w}{ANSI_RESET}", inner_w))
+    if stage == "confirm":
+        req_tag = f" (~{job.plan.required_download_gb:.2f} GB)" if job.plan.required_download_gb > 0 else ""
+        ctrl = (
+            f"{ANSI_BOLD}{red}▸{ANSI_RESET} {ANSI_BOLD}{ok}[Y] DOWNLOAD MISSING{req_tag}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}   "
+            f"{muted}·   {cream}[N / Esc]{muted} SKIP FOR NOW{ANSI_RESET}"
+        )
+        title = f"MODEL MANIFEST · {job.cheat_code} · DOWNLOAD MISSING TENSORS?"
+    elif stage == "paused":
+        ctrl = (
+            f"{ANSI_BOLD}{ok}[R / P / Space] RESUME{ANSI_NORMAL_INTENSITY}{ANSI_RESET}   "
+            f"{muted}·   {ANSI_BOLD}{crit}[C / Esc] CANCEL & CLEAN{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+        )
+        title = f"MODEL DOWNLOAD · {job.cheat_code} · PAUSED ({overall_pct:.0f}%)"
+    elif stage in ("queued", "downloading", "verifying"):
+        ctrl = (
+            f"{ANSI_BOLD}{warn}[P / Space] PAUSE{ANSI_NORMAL_INTENSITY}{ANSI_RESET}   "
+            f"{muted}·   {ANSI_BOLD}{crit}[C / Esc] CANCEL{ANSI_NORMAL_INTENSITY}{ANSI_RESET}"
+        )
+        title = f"MODEL DOWNLOAD · {job.cheat_code} · {stage.upper()} ({overall_pct:.0f}%)"
+    elif stage == "completed":
+        ctrl = f"{ok}✓ Ready to run!{ANSI_RESET}   {muted}·   {cream}[Esc / X]{muted} DISMISS{ANSI_RESET}"
+        title = f"MODEL DOWNLOAD · {job.cheat_code} · COMPLETE"
+    elif stage in ("cancelled", "failed"):
+        ctrl = (
+            f"{ANSI_BOLD}{ok}[R] RETRY DOWNLOAD{ANSI_NORMAL_INTENSITY}{ANSI_RESET}   "
+            f"{muted}·   {cream}[Esc / X]{muted} DISMISS{ANSI_RESET}"
+        )
+        title = f"MODEL DOWNLOAD · {job.cheat_code} · {stage.upper()}"
+    else:
+        ctrl = f"{warn}Free space on {vault_label} to download{ANSI_RESET}   {muted}·   {cream}[Esc / X]{muted} DISMISS{ANSI_RESET}"
+        title = f"MODEL MANIFEST · {job.cheat_code} · LOW DISK SPACE"
+    body.append(_pad(ctrl, inner_w))
+
+    return _bento_box("下", title, body, box_w, active=active or stage in ("confirm", "downloading", "paused", "verifying"))
+
+
 def render_template_preview_bento(
     cheat: CheatCode,
     preview: BraillePreview,
@@ -1398,6 +1762,12 @@ class TtsPanel:
         gap = 1 if get_bento_spacing() in ("compact", "normal") else max(1, get_bento_gap_rows(h))
         top_block_h = len(deck_box) if side_menu else (len(deck_box) + gap + len(menu_box))
 
+        # Interactive Model Manifest Prompt / Live Download Workflow Bento (shown on ROM load or active download!)
+        dl_box: list[str] = []
+        if self.deck.download_job is not None:
+            dl_box = render_model_download_bento(self.deck.download_job, cheat_w, active=self.deck.focused)
+        dl_reserve = (len(dl_box) + gap) if dl_box else 0
+
         # Resolve optional 3-point triangulated Braille preview for the highlighted/active Cheat Code
         preview_box: list[str] = []
         if self._preview_provider is not None and self.deck.inserted is not None:
@@ -1418,10 +1788,10 @@ class TtsPanel:
                     preview_box = render_template_preview_bento(preview_cheat, prev, cheat_w)
 
         preview_reserve = (len(preview_box) + gap) if preview_box else 0
-        remaining_h = max(10, h - top_push - top_block_h - gap - 2) if preview_box else max(8, h - top_push - top_block_h - gap - 2)
+        remaining_h = max(10, h - top_push - top_block_h - dl_reserve - gap - 2) if preview_box else max(8, h - top_push - top_block_h - dl_reserve - gap - 2)
         cheat_box = render_cheat_browser(self.deck, cheat_w, max_body_rows=min(12 if preview_box else 18, remaining_h))
 
-        total_rows = max(h, top_push + top_block_h + gap + len(cheat_box) + preview_reserve)
+        total_rows = max(h, top_push + top_block_h + dl_reserve + gap + len(cheat_box) + preview_reserve)
         spacer = " " * w
         left_margin = " " * pad_left
         mid_gap = " " * gap_cols
@@ -1446,8 +1816,16 @@ class TtsPanel:
                 lines[menu_y0 + i] = _pad(f"{left_margin}{m_line}", w)
             protected.append((pad_left, menu_y0, box_w, len(menu_box)))
 
+        # Paint interactive Model Manifest Prompt / Live Download Bento directly beneath the Console Deck
+        if dl_box:
+            dl_y0 = top_push + top_block_h + gap
+            for i, dl_line in enumerate(dl_box):
+                if dl_y0 + i < len(lines):
+                    lines[dl_y0 + i] = _pad(f"{left_margin}{dl_line}", w)
+            protected.append((pad_left, dl_y0, cheat_w, len(dl_box)))
+
         # Paint ROM GENIE · CHEAT CODES Bento
-        cheat_y0 = top_push + top_block_h + gap
+        cheat_y0 = top_push + top_block_h + dl_reserve + gap
         for i, c_line in enumerate(cheat_box):
             if cheat_y0 + i < len(lines):
                 lines[cheat_y0 + i] = _pad(f"{left_margin}{c_line}", w)

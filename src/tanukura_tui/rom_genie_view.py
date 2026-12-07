@@ -35,6 +35,7 @@ from tanukura_tui.console_deck import (
     ConsoleDeckState,
     _bento_box,
     _pad,
+    render_model_download_bento,
     render_template_preview_bento,
 )
 from tanukura_tui.rom_genie import (
@@ -50,6 +51,7 @@ from tanukura_tui.rom_genie import (
     CheatCode,
     CheatModelDep,
     HostModelAudit,
+    ModelDownloadJob,
     ModelPipelinePlan,
     group_cheat_codes,
     placement_preset,
@@ -355,6 +357,9 @@ class RomGeniePanel:
                 self.status_message = f"★ ARMED {cheat.code} · {cheat.name} ({cheat.placement.label})"
         else:
             self.status_message = f"★ SAVED ACTIVE {cheat.code} on {updated.name} ({cheat.placement.label})"
+            if self.deck is not None and updated.application == "comfyui":
+                self.deck._dismissed_manifest_key = None
+                self.deck.check_active_manifest(spec=updated, cheat=cheat, force=False)
         return cheat
 
     def toggle_favorite_selected(self) -> CheatCode | None:
@@ -877,12 +882,16 @@ class RomGeniePanel:
         self.last_pipeline_plan = plan
         if plan.needs_user_download_confirm:
             self.pending_download_plan = plan
+            if self.deck is not None and not (self.deck.download_job is not None and self.deck.download_job.is_active):
+                self.deck.download_job = ModelDownloadJob.from_plan(cart.cart_id, cart.name, cheat.code, cheat.name, plan)
             self.status_message = (
                 f"CONFIRM DOWNLOAD {len(plan.missing_items)} model(s) (~{plan.required_download_gb:.1f}G) · "
                 f"{plan.vault_free_gb:.1f}G free · [Y/Enter] download+cipher-crest · [Esc/N] cancel"
             )
         else:
             self.pending_download_plan = None
+            if self.deck is not None and plan.missing_items and not plan.has_disk_space:
+                self.deck.download_job = ModelDownloadJob.from_plan(cart.cart_id, cart.name, cheat.code, cheat.name, plan)
             self.status_message = plan.summary or f"Resolved {plan.ready_count}/{len(plan.items)} models"
         return plan
 
@@ -894,6 +903,12 @@ class RomGeniePanel:
         cheat = self._current_cheat(cart)
         if plan is None or cart is None or cheat is None:
             return "noop"
+        if self.deck is not None and self.deck._on_start_download is not None:
+            if self.deck.download_job is None or self.deck.download_job.cheat_code != cheat.code:
+                self.deck.download_job = ModelDownloadJob.from_plan(cart.cart_id, cart.name, cheat.code, cheat.name, plan)
+            if self.deck.start_download_job(spec=cart, cheat=cheat):
+                self.status_message = f"★ Downloading & verifying {len(plan.missing_items)} model(s) via cipher-crest…"
+                return "select"
         if self._on_download_models is None:
             self.status_message = "Download handler not attached"
             return "noop"
@@ -908,7 +923,7 @@ class RomGeniePanel:
         return "select"
 
     def handle_key(self, key: str, data: str = "") -> str | None:
-        k = (key or "").lower()
+        k = ConsoleDeckState._norm_action_key(key, data)
 
         # Two-step download confirmation prompt (only after disk space verified!)
         if self.pending_download_plan is not None:
@@ -916,9 +931,22 @@ class RomGeniePanel:
                 return self.confirm_pending_download()
             if k in ("n", "escape", "esc"):
                 self.pending_download_plan = None
+                if self.deck is not None and self.deck.download_job is not None and self.deck.download_job.is_prompting:
+                    self.deck.dismiss_download_job()
                 self.status_message = "Download cancelled — vault & ComfyUI unchanged"
                 return "menu-back"
             return "noop"
+
+        # Shared interactive Download Workflow controls (Confirm / Pause / Resume / Cancel / Retry / Dismiss)
+        if not self.creating and not self.search_active and self.deck is not None and self.deck.download_job is not None:
+            dl_act = self.deck.handle_download_key(key, data, allow_enter_confirm=False)
+            if dl_act is not None:
+                job = self.deck.download_job
+                if job is not None:
+                    self.status_message = job.status_detail
+                elif dl_act == "download-dismiss":
+                    self.status_message = "Download prompt dismissed — vault & ComfyUI unchanged"
+                return dl_act
 
         # Inline new / clone Cheat Code name typing
         if self.creating:
@@ -1546,10 +1574,16 @@ class RomGeniePanel:
         gap = get_bento_gap_rows(h)
         top_h = max(len(ws_box), len(audit_box)) if side_audit else len(ws_box)
 
-        # Optional 3-point triangulated Braille preview directly underneath ROM GENIE when available
-        preview_box: list[str] = []
+        # Shared interactive Model Manifest Prompt / Live Download Workflow Bento when active
         preview_w = (box_w + gap_cols + audit_w) if side_audit else box_w
         preview_pad_left = pad_left
+        dl_box: list[str] = []
+        if self.deck is not None and self.deck.download_job is not None:
+            dl_box = render_model_download_bento(self.deck.download_job, preview_w, active=self.focused)
+        dl_block_h = (len(dl_box) + gap) if dl_box else 0
+
+        # Optional 3-point triangulated Braille preview directly underneath ROM GENIE when available
+        preview_box: list[str] = []
         if self._preview_provider is not None and cart is not None:
             preview_cheat = cheat
             if self.focus_zone == "catalog":
@@ -1567,10 +1601,11 @@ class RomGeniePanel:
                     preview_box = render_template_preview_bento(preview_cheat, prev, preview_w)
 
         preview_block_h = (len(preview_box) + gap) if preview_box else 0
-        rem_h = max(14, h - top_push - top_h - gap - preview_block_h - 2) if preview_box else max(8, h - top_push - top_h - gap - 2)
+        mid_block_h = dl_block_h + preview_block_h
+        rem_h = max(14, h - top_push - top_h - gap - mid_block_h - 2) if mid_block_h else max(8, h - top_push - top_h - gap - 2)
         cat_box = self._catalog_bento(cat_w, cart, max_body_rows=min(_CATALOG_MAX_BODY_ROWS, rem_h))
 
-        total_rows = max(h, top_push + top_h + gap + preview_block_h + len(cat_box))
+        total_rows = max(h, top_push + top_h + gap + mid_block_h + len(cat_box))
         spacer = " " * w
         left_margin = " " * pad_left
         mid_gap = " " * gap_cols
@@ -1590,16 +1625,24 @@ class RomGeniePanel:
         if side_audit and audit_box:
             protected.append((audit_x, top_push, audit_w, len(audit_box)))
 
+        if dl_box:
+            dl_margin = " " * preview_pad_left
+            dl_y0 = top_push + top_h + gap
+            for i, d_ln in enumerate(dl_box):
+                if dl_y0 + i < len(lines):
+                    lines[dl_y0 + i] = _pad(f"{dl_margin}{d_ln}", w)
+            protected.append((preview_pad_left, dl_y0, preview_w, len(dl_box)))
+
         if preview_box:
             prev_margin = " " * preview_pad_left
-            prev_y0 = top_push + top_h + gap
+            prev_y0 = top_push + top_h + gap + dl_block_h
             for i, p_ln in enumerate(preview_box):
                 if prev_y0 + i < len(lines):
                     lines[prev_y0 + i] = _pad(f"{prev_margin}{p_ln}", w)
             protected.append((preview_pad_left, prev_y0, preview_w, len(preview_box)))
 
         cat_left_margin = " " * cat_pad_left
-        cat_y0 = top_push + top_h + gap + preview_block_h
+        cat_y0 = top_push + top_h + gap + mid_block_h
         for i, c_ln in enumerate(cat_box):
             if cat_y0 + i < len(lines):
                 lines[cat_y0 + i] = _pad(f"{cat_left_margin}{c_ln}", w)

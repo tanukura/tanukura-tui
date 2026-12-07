@@ -32,6 +32,8 @@ import functools
 import hashlib
 import json
 import re
+import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -59,6 +61,8 @@ __all__ = [
     "CheatComputePlacement",
     "CheatModelDep",
     "HostModelAudit",
+    "ModelDownloadJob",
+    "ModelFileProgress",
     "ModelPipelinePlan",
     "ModelResolutionItem",
     "builtin_comfyui_cheat_codes",
@@ -491,6 +495,363 @@ class ModelPipelinePlan:
     @property
     def needs_user_download_confirm(self) -> bool:
         return bool(self.missing_items) and self.has_disk_space
+
+
+@dataclass
+class ModelFileProgress:
+    """Mutable per-file progress state inside a live `ModelDownloadJob`."""
+
+    dep: CheatModelDep
+    status: str = "queued"  # linked | newly_linked | queued | downloading | paused | verifying | downloaded_verified | cancelled | hash_mismatch | insufficient_space | error
+    bytes_done: int = 0
+    bytes_total: int = 0
+    message: str = ""
+    sha256_prefix: str = ""
+    vault_path: str = ""
+    target_path: str = ""
+
+    @property
+    def is_ready(self) -> bool:
+        return self.status in ("linked", "newly_linked", "downloaded_verified")
+
+    @property
+    def needs_download(self) -> bool:
+        return self.status in ("missing", "queued", "downloading", "paused", "verifying", "cancelled", "error")
+
+    @property
+    def percent(self) -> float:
+        if self.is_ready:
+            return 100.0
+        if self.bytes_total <= 0:
+            return 0.0
+        return max(0.0, min(100.0, (self.bytes_done / self.bytes_total) * 100.0))
+
+
+class ModelDownloadJob:
+    """Thread-safe interactive model manifest prompt & live download workflow (confirm -> progress -> pause/resume/cancel).
+
+    Shared across both the `TTS` and `ROM GENIE` tabs so a ROM load or Cheat Code swap that detects
+    missing weights actively asks the user to download them and streams live byte-level progress,
+    transfer rate, ETA, SHA-256 verification, pause/resume (HTTP Range), and instant cancel.
+    """
+
+    def __init__(
+        self,
+        *,
+        cart_id: str,
+        cart_name: str,
+        cheat_code: str,
+        cheat_name: str,
+        plan: ModelPipelinePlan,
+        stage: str = "confirm",
+        files: Sequence[ModelFileProgress] = (),
+        status_detail: str = "",
+    ) -> None:
+        self._lock = threading.Lock()
+        self._unpaused = threading.Event()
+        self._unpaused.set()
+        self._cancelled = threading.Event()
+
+        self.cart_id: str = str(cart_id or "")
+        self.cart_name: str = str(cart_name or "")
+        self.cheat_code: str = str(cheat_code or "")
+        self.cheat_name: str = str(cheat_name or "")
+        self.plan: ModelPipelinePlan = plan
+        self.stage: str = stage
+        self.files: list[ModelFileProgress] = list(files)
+        self.active_index: int = -1
+        self.speed_bps: float = 0.0
+        self.verify_bytes_done: int = 0
+        self.verify_bytes_total: int = 0
+        self.status_detail: str = status_detail or plan.summary
+        self.started_at: float = 0.0
+        self.finished_at: float = 0.0
+        self.result_plan: ModelPipelinePlan | None = None
+
+    @classmethod
+    def from_plan(
+        cls,
+        cart_id: str,
+        cart_name: str,
+        cheat_code: str,
+        cheat_name: str,
+        plan: ModelPipelinePlan,
+    ) -> ModelDownloadJob:
+        """Build a live manifest confirmation / download job from a Stage-1 `ModelPipelinePlan`."""
+        gib = 1024**3
+        entries: list[ModelFileProgress] = []
+        for item in plan.items:
+            est_bytes = int(round(max(0.0, float(item.size_gb or item.dep.size_gb)) * gib))
+            entries.append(
+                ModelFileProgress(
+                    dep=item.dep,
+                    status=item.status,
+                    bytes_done=est_bytes if item.is_ready else 0,
+                    bytes_total=est_bytes,
+                    message=item.message,
+                    sha256_prefix=(item.actual_sha256 or item.expected_sha256)[:12],
+                    vault_path=item.vault_path,
+                    target_path=item.target_path,
+                )
+            )
+        if not plan.missing_items:
+            stage = "completed"
+        elif not plan.has_disk_space:
+            stage = "insufficient_space"
+        else:
+            stage = "confirm"
+        return cls(
+            cart_id=cart_id,
+            cart_name=cart_name,
+            cheat_code=cheat_code,
+            cheat_name=cheat_name,
+            plan=plan,
+            stage=stage,
+            files=entries,
+            status_detail=plan.summary,
+        )
+
+    # -- control signals -----------------------------------------------------
+    @property
+    def is_prompting(self) -> bool:
+        with self._lock:
+            return self.stage == "confirm"
+
+    @property
+    def is_active(self) -> bool:
+        with self._lock:
+            return self.stage in ("queued", "downloading", "paused", "verifying")
+
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self.stage == "paused" or (not self._unpaused.is_set() and not self._cancelled.is_set())
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    @property
+    def is_terminal(self) -> bool:
+        with self._lock:
+            return self.stage in ("completed", "cancelled", "failed", "insufficient_space")
+
+    def begin_download(self) -> None:
+        """Transition into active download (`confirm` / `cancelled` / `failed` -> `queued`)."""
+        with self._lock:
+            self._cancelled.clear()
+            self._unpaused.set()
+            self.stage = "queued"
+            self.active_index = -1
+            self.speed_bps = 0.0
+            self.verify_bytes_done = 0
+            self.verify_bytes_total = 0
+            self.started_at = time.monotonic()
+            self.finished_at = 0.0
+            self.result_plan = None
+            for fp in self.files:
+                if not fp.is_ready:
+                    fp.status = "queued"
+                    fp.bytes_done = 0
+                    fp.message = "queued for download"
+            pending = sum(1 for fp in self.files if not fp.is_ready)
+            self.status_detail = f"Starting download of {pending} missing model(s) -> cipher-crest SHA-256…"
+
+    def pause(self) -> bool:
+        """Pause an active download while keeping the `.part` file on disk for HTTP Range resume."""
+        with self._lock:
+            if self.stage not in ("queued", "downloading"):
+                return False
+            self._unpaused.clear()
+            self.stage = "paused"
+            self.speed_bps = 0.0
+            if 0 <= self.active_index < len(self.files):
+                self.files[self.active_index].status = "paused"
+                self.files[self.active_index].message = "paused (press R/P to resume)"
+            self.status_detail = "⏸ Download paused · [R/P] Resume · [C/Esc] Cancel"
+            return True
+
+    def resume(self) -> bool:
+        """Resume a paused download seamlessly from the existing byte offset."""
+        with self._lock:
+            if self.stage != "paused":
+                return False
+            self.stage = "downloading"
+            if 0 <= self.active_index < len(self.files):
+                self.files[self.active_index].status = "downloading"
+                self.files[self.active_index].message = "resuming…"
+            self.status_detail = "Resuming download…"
+            self._unpaused.set()
+            return True
+
+    def toggle_pause(self) -> str:
+        """Toggle between downloading and paused; returns `'paused'`, `'resumed'`, or `'noop'`."""
+        with self._lock:
+            if self.stage == "paused":
+                self.stage = "downloading"
+                if 0 <= self.active_index < len(self.files):
+                    self.files[self.active_index].status = "downloading"
+                    self.files[self.active_index].message = "resuming…"
+                self.status_detail = "Resuming download…"
+                self._unpaused.set()
+                return "resumed"
+            if self.stage in ("queued", "downloading"):
+                self._unpaused.clear()
+                self.stage = "paused"
+                self.speed_bps = 0.0
+                if 0 <= self.active_index < len(self.files):
+                    self.files[self.active_index].status = "paused"
+                    self.files[self.active_index].message = "paused (press R/P to resume)"
+                self.status_detail = "⏸ Download paused · [R/P] Resume · [C/Esc] Cancel"
+                return "paused"
+            return "noop"
+
+    def cancel(self) -> bool:
+        """Cancel the download immediately, waking any paused worker so `.part` is cleaned."""
+        with self._lock:
+            if self.stage in ("completed", "cancelled"):
+                return False
+            self._cancelled.set()
+            self._unpaused.set()
+            self.speed_bps = 0.0
+            self.stage = "cancelled"
+            self.finished_at = time.monotonic()
+            for fp in self.files:
+                if fp.status in ("queued", "downloading", "paused", "verifying"):
+                    fp.status = "cancelled"
+                    fp.message = "cancelled by user"
+            self.status_detail = "✕ Download cancelled · partial staging cleaned"
+            return True
+
+    def wait_if_paused(self, poll_s: float = 0.05) -> bool:
+        """Block cleanly while paused. Returns `False` if cancelled, `True` when active."""
+        while not self._unpaused.is_set():
+            if self._cancelled.is_set():
+                return False
+            self._unpaused.wait(timeout=poll_s)
+        return not self._cancelled.is_set()
+
+    # -- worker progress updates ---------------------------------------------
+    def update_file(
+        self,
+        index: int,
+        *,
+        stage: str | None = None,
+        status: str | None = None,
+        bytes_done: int | None = None,
+        bytes_total: int | None = None,
+        speed_bps: float | None = None,
+        message: str | None = None,
+        sha256_prefix: str | None = None,
+        detail: str | None = None,
+        verify_done: int | None = None,
+        verify_total: int | None = None,
+    ) -> None:
+        with self._lock:
+            if self._cancelled.is_set():
+                return
+            self.active_index = index
+            if stage is not None and not (self.stage == "paused" and stage == "downloading"):
+                self.stage = stage
+            if 0 <= index < len(self.files):
+                fp = self.files[index]
+                if status is not None and not (self.stage == "paused" and status == "downloading"):
+                    fp.status = status
+                if bytes_done is not None:
+                    fp.bytes_done = max(0, int(bytes_done))
+                if bytes_total is not None and bytes_total >= 0:
+                    fp.bytes_total = int(bytes_total)
+                if message is not None:
+                    fp.message = str(message)
+                if sha256_prefix is not None:
+                    fp.sha256_prefix = str(sha256_prefix)
+            if speed_bps is not None:
+                self.speed_bps = max(0.0, float(speed_bps))
+            if verify_done is not None:
+                self.verify_bytes_done = max(0, int(verify_done))
+            if verify_total is not None:
+                self.verify_bytes_total = max(0, int(verify_total))
+            if detail is not None and self.stage != "paused":
+                self.status_detail = str(detail)
+
+    def finish(
+        self,
+        stage: str,
+        summary: str,
+        *,
+        result_plan: ModelPipelinePlan | None = None,
+    ) -> None:
+        with self._lock:
+            if self._cancelled.is_set() and stage != "cancelled":
+                stage = "cancelled"
+            self.stage = stage
+            self.speed_bps = 0.0
+            self.finished_at = time.monotonic()
+            self.status_detail = str(summary or "")
+            if result_plan is not None:
+                self.result_plan = result_plan
+                self.plan = result_plan
+
+    # -- read snapshots for 20 FPS TUI rendering -----------------------------
+    def snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot for rendering progress bars, speed, ETA, and file manifest."""
+        with self._lock:
+            files_copy = [replace(fp) for fp in self.files]
+            stage = self.stage
+            active_idx = self.active_index
+            speed_bps = self.speed_bps
+            detail = self.status_detail
+            v_done = self.verify_bytes_done
+            v_tot = self.verify_bytes_total
+
+        dl_files = [f for f in files_copy if f.status not in ("linked", "newly_linked")]
+        done_files = sum(1 for f in dl_files if f.status == "downloaded_verified")
+        total_dl_files = len(dl_files)
+        ready_total = sum(1 for f in files_copy if f.is_ready)
+        missing_total = len(files_copy) - ready_total
+
+        # Overall batch percent across files that actually need downloading
+        known_tot = sum(f.bytes_total for f in dl_files if f.bytes_total > 0)
+        known_done = sum(min(f.bytes_done, f.bytes_total) if f.bytes_total > 0 else f.bytes_done for f in dl_files)
+        if stage == "completed":
+            overall_pct = 100.0
+        elif known_tot > 0:
+            overall_pct = max(0.0, min(100.0, (known_done / known_tot) * 100.0))
+        elif total_dl_files > 0:
+            overall_pct = max(0.0, min(100.0, sum(f.percent for f in dl_files) / total_dl_files))
+        else:
+            overall_pct = 100.0
+
+        active_file = files_copy[active_idx] if 0 <= active_idx < len(files_copy) else None
+        if stage == "verifying" and v_tot > 0:
+            file_pct = max(0.0, min(100.0, (v_done / v_tot) * 100.0))
+        elif active_file is not None:
+            file_pct = active_file.percent
+        else:
+            file_pct = overall_pct
+
+        remaining_bytes = max(0, known_tot - known_done) if known_tot > 0 else 0
+        eta_s = (remaining_bytes / speed_bps) if (speed_bps > 1024.0 and remaining_bytes > 0 and stage == "downloading") else None
+
+        return {
+            "stage": stage,
+            "files": files_copy,
+            "active_index": active_idx,
+            "active_file": active_file,
+            "done_dl_files": done_files,
+            "total_dl_files": total_dl_files,
+            "ready_total": ready_total,
+            "missing_total": missing_total,
+            "bytes_done": known_done,
+            "bytes_total": known_tot,
+            "overall_percent": overall_pct,
+            "file_percent": file_pct,
+            "speed_mb_s": speed_bps / (1024.0 * 1024.0),
+            "eta_seconds": eta_s,
+            "detail": detail,
+            "verify_done": v_done,
+            "verify_total": v_tot,
+        }
 
 
 @dataclass(frozen=True)

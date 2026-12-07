@@ -1283,3 +1283,102 @@ def test_braille_triangulated_preview_renders_under_rom_genie_in_tts_and_rom_gen
     assert not any("3-PT TRIAD" in ln or "PROMINENT" in ln for ln in rg_prev_slice)
     assert any("MODEL" in ln for ln in rg_prev_slice)
     assert any(0x2800 <= ord(ch) <= 0x28FF for ln in rg_prev_slice for ch in ln)
+
+
+def test_rom_load_prompts_missing_manifest_and_interactive_download_controls(tmp_path) -> None:
+    """Loading a ComfyUI ROM with missing tensors auto-prompts in TTS & ROM GENIE with %, pause/resume & cancel."""
+    from tanukura_tui.cartridge import builtin_easel_comfyui
+    from tanukura_tui.rom_genie import CheatModelDep, ModelPipelinePlan, ModelResolutionItem
+
+    lib = CartridgeLibrary(tmp_path)
+    comfy = builtin_easel_comfyui()
+    lib.save(comfy)
+    cheat = comfy.active_cheat
+    assert cheat is not None
+
+    dep_ready = CheatModelDep("qwen_3_06b_base.safetensors", "text_encoders", size_gb=1.11)
+    dep_miss = CheatModelDep(
+        "anima-turbo-lora-v0.2.safetensors",
+        "loras",
+        url="https://huggingface.co/circlestone-labs/Anima-Official-LoRAs/resolve/main/anima-turbo-lora-v0.2.safetensors",
+        size_gb=0.14,
+    )
+
+    def _fake_resolve(spec, ch):
+        return ModelPipelinePlan(
+            cart_id=spec.cart_id,
+            cheat_code=ch.code,
+            vault_root=r"F:\MODELS",
+            vault_free_gb=494.0,
+            vault_total_gb=1863.0,
+            required_download_gb=0.14,
+            has_disk_space=True,
+            items=(
+                ModelResolutionItem(dep=dep_ready, status="linked", size_gb=1.11, message="present in ComfyUI models"),
+                ModelResolutionItem(dep=dep_miss, status="missing", size_gb=0.14, message="not in vault"),
+            ),
+            summary="1 missing (~0.1G) · 494.0G free — confirm download?",
+        )
+
+    started_jobs: list[object] = []
+
+    def _fake_start(_cart, _ch, job):
+        started_jobs.append(job)
+        job.update_file(
+            1,
+            stage="downloading",
+            status="downloading",
+            bytes_done=70 * 1024 * 1024,
+            bytes_total=140 * 1024 * 1024,
+            speed_bps=25.0 * 1024 * 1024,
+            message="downloading…",
+        )
+
+    deck = ConsoleDeckState(
+        library=lib,
+        on_resolve_models=_fake_resolve,
+        on_start_download=_fake_start,
+    )
+    deck.focused = True
+    deck.insert(comfy)
+
+    # 1. Inserting the ROM automatically prompts the user with the missing manifest
+    assert deck.download_job is not None
+    assert deck.download_job.stage == "confirm"
+
+    tts = TtsPanel(deck)
+    tts_plain = "\n".join(_strip(ln) for ln in tts.render(130, 56))
+    assert "DOWNLOAD MISSING TENSORS?" in tts_plain
+    assert "anima-turbo-lora-v0.2.safetensors" in tts_plain
+    assert "[Y] DOWNLOAD MISSING" in tts_plain
+
+    rg = RomGeniePanel(deck, library=lib)
+    rg.selected_cart_id = comfy.cart_id
+    rg_plain = "\n".join(_strip(ln) for ln in rg.render(140, 62))
+    assert "DOWNLOAD MISSING TENSORS?" in rg_plain
+
+    # 2. Pressing Y (including pax `("char", "y")` encoding) launches download with live % bar
+    assert deck.handle_key("char", "y") == "download-start"
+    assert len(started_jobs) == 1
+    assert deck.download_job.stage == "downloading"
+    dl_plain = "\n".join(_strip(ln) for ln in tts.render(130, 56))
+    assert "50.0%" in dl_plain
+    assert "25.0 MB/s" in dl_plain
+    assert "[P / Space] PAUSE" in dl_plain
+    assert "[C / Esc] CANCEL" in dl_plain
+
+    # 3. Pause via Space/P, verify PAUSED banner, Resume via R, Cancel via C, Dismiss via X
+    assert deck.handle_key("space") == "download-paused"
+    assert deck.download_job.is_paused
+    paused_plain = "\n".join(_strip(ln) for ln in tts.render(130, 56))
+    assert "PAUSED" in paused_plain
+    assert "[R / P / Space] RESUME" in paused_plain
+
+    assert deck.handle_key("char", "r") == "download-resumed"
+    assert deck.download_job.stage == "downloading"
+
+    assert deck.handle_key("char", "c") == "download-cancel"
+    assert deck.download_job.stage == "cancelled"
+    assert deck.handle_key("char", "x") == "download-dismiss"
+    assert deck.download_job is None
+
