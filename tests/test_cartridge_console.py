@@ -1219,3 +1219,56 @@ def test_rom_genie_llm_templater_params_multi_model_clone_and_bounded_scroll(tmp
         assert any("PARAMS" in ln for ln in lines_bot[:30])
     finally:
         set_bento_spacing(prev_spacing)
+
+
+def test_braille_triangulated_preview_renders_under_rom_genie_in_tts_and_rom_genie_tabs(tmp_path) -> None:
+    """3-point color-triangulated Braille image preview renders cleanly under ROM Genie in both TTS and ROM GENIE."""
+    from tanukura_tui.braille_art import render_triangulated_braille
+    from tanukura_tui.cartridge import builtin_easel_comfyui
+    from tanukura_tui.ui import visual_cell_width
+
+    # Synthesize a bright teal-blue gradient RGB buffer (32x16) and verify 3-point triad + Braille output
+    w_px, h_px = 32, 16
+    buf = bytearray()
+    for y in range(h_px):
+        for x in range(w_px):
+            scale = (x + y) / (w_px + h_px)
+            buf.extend((int(20 + 60 * scale), int(120 + 110 * scale), int(160 + 80 * scale)))
+
+    sample = render_triangulated_braille(bytes(buf), w_px, h_px, cols=28, rows=6)
+    assert len(sample.lines) == 6
+    assert len(sample.triad_rgb) == 3
+    assert len(sample.triad_hex) == 3
+    assert all(visual_cell_width(ln) == 28 for ln in sample.lines)
+    # Contains real Unicode Braille characters (`U+2800`..`U+28FF`)
+    joined_plain = "".join(_strip(ln) for ln in sample.lines)
+    assert any(0x2800 <= ord(ch) <= 0x28FF for ch in joined_plain)
+
+    lib = CartridgeLibrary(tmp_path)
+    comfy = builtin_easel_comfyui()
+    lib.save(comfy)
+
+    def _provider(spec, cheat, cols, rows):
+        return render_triangulated_braille(bytes(buf), w_px, h_px, cols=cols, rows=rows)
+
+    # 1. TTS tab renders `TEMPLATE PREVIEW` directly beneath `ROM GENIE · CHEAT CODES`
+    deck = ConsoleDeckState(library=lib)
+    deck.insert(comfy)
+    tts = TtsPanel(deck, preview_provider=_provider)
+    tts_lines = [_strip(ln) for ln in tts.render(140, 62)]
+    rg_row = next(i for i, ln in enumerate(tts_lines) if "ROM GENIE · CHEAT CODES" in ln)
+    prev_row = next(i for i, ln in enumerate(tts_lines) if "TEMPLATE PREVIEW" in ln)
+    assert prev_row > rg_row
+    assert any("3-PT TRIAD" in ln for ln in tts_lines[prev_row:])
+    assert any(0x2800 <= ord(ch) <= 0x28FF for ln in tts_lines[prev_row:] for ch in ln)
+
+    # 2. ROM GENIE tab renders `TEMPLATE PREVIEW` directly beneath `CHEAT WORKSHOP` (and above `CHEAT CODE CATALOG`)
+    rg = RomGeniePanel(library=lib, preview_provider=_provider)
+    rg.selected_cart_id = comfy.cart_id
+    rg_lines = [_strip(ln) for ln in rg.render(150, 72)]
+    ws_row = next(i for i, ln in enumerate(rg_lines) if "CHEAT WORKSHOP" in ln)
+    rg_prev_row = next(i for i, ln in enumerate(rg_lines) if "TEMPLATE PREVIEW" in ln)
+    cat_row = next(i for i, ln in enumerate(rg_lines) if "CHEAT CODE CATALOG" in ln)
+    assert ws_row < rg_prev_row < cat_row
+    assert any("3-PT TRIAD" in ln for ln in rg_lines[rg_prev_row:cat_row])
+    assert any(0x2800 <= ord(ch) <= 0x28FF for ln in rg_lines[rg_prev_row:cat_row] for ch in ln)

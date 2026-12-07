@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
+from tanukura_tui.braille_art import BraillePreview
 from tanukura_tui.canvas import default_role_sgr
 from tanukura_tui.cartridge import CartridgeLibrary, CartridgeSpec
 from tanukura_tui.compute import DiskVolume
@@ -34,6 +35,7 @@ from tanukura_tui.console_deck import (
     ConsoleDeckState,
     _bento_box,
     _pad,
+    render_template_preview_bento,
 )
 from tanukura_tui.rom_genie import (
     COMPUTE_PLACEMENTS,
@@ -171,6 +173,7 @@ class RomGeniePanel:
         disk_provider: Callable[[], tuple[DiskVolume, ...]] | None = None,
         on_resolve_models: Callable[[CartridgeSpec, CheatCode], ModelPipelinePlan] | None = None,
         on_download_models: Callable[[CartridgeSpec, CheatCode, ModelPipelinePlan], str | ModelPipelinePlan | None] | None = None,
+        preview_provider: Callable[[CartridgeSpec, CheatCode, int, int], BraillePreview | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.deck = deck
@@ -185,6 +188,7 @@ class RomGeniePanel:
         self._disk_provider = disk_provider
         self._on_resolve_models = on_resolve_models
         self._on_download_models = on_download_models
+        self._preview_provider = preview_provider
         self._clock = clock
 
         self.focused: bool = False
@@ -1541,10 +1545,31 @@ class RomGeniePanel:
         top_push = 1 if h >= 6 else 0
         gap = get_bento_gap_rows(h)
         top_h = max(len(ws_box), len(audit_box)) if side_audit else len(ws_box)
-        rem_h = max(8, h - top_push - top_h - gap - 2)
+
+        # Optional 3-point triangulated Braille preview directly underneath ROM GENIE when available
+        preview_box: list[str] = []
+        preview_w = (box_w + gap_cols + audit_w) if side_audit else box_w
+        preview_pad_left = pad_left
+        if self._preview_provider is not None and cart is not None:
+            preview_cheat = cheat
+            if self.focus_zone == "catalog":
+                f_items = self.filtered_cheats(cart)
+                if 0 <= self.catalog_index < len(f_items):
+                    preview_cheat = f_items[self.catalog_index]
+            if preview_cheat is not None:
+                art_cols = min(44, max(20, (preview_w - 8) // 2))
+                try:
+                    prev = self._preview_provider(cart, preview_cheat, art_cols, 9)
+                except Exception:  # noqa: BLE001
+                    prev = None
+                if prev is not None and prev.lines:
+                    preview_box = render_template_preview_bento(preview_cheat, prev, preview_w)
+
+        preview_block_h = (len(preview_box) + gap) if preview_box else 0
+        rem_h = max(8, h - top_push - top_h - gap - preview_block_h - 2)
         cat_box = self._catalog_bento(cat_w, cart, max_body_rows=min(_CATALOG_MAX_BODY_ROWS, rem_h))
 
-        total_rows = max(h, top_push + top_h + gap + len(cat_box))
+        total_rows = max(h, top_push + top_h + gap + preview_block_h + len(cat_box))
         spacer = " " * w
         left_margin = " " * pad_left
         mid_gap = " " * gap_cols
@@ -1564,8 +1589,16 @@ class RomGeniePanel:
         if side_audit and audit_box:
             protected.append((audit_x, top_push, audit_w, len(audit_box)))
 
+        if preview_box:
+            prev_margin = " " * preview_pad_left
+            prev_y0 = top_push + top_h + gap
+            for i, p_ln in enumerate(preview_box):
+                if prev_y0 + i < len(lines):
+                    lines[prev_y0 + i] = _pad(f"{prev_margin}{p_ln}", w)
+            protected.append((preview_pad_left, prev_y0, preview_w, len(preview_box)))
+
         cat_left_margin = " " * cat_pad_left
-        cat_y0 = top_push + top_h + gap
+        cat_y0 = top_push + top_h + gap + preview_block_h
         for i, c_ln in enumerate(cat_box):
             if cat_y0 + i < len(lines):
                 lines[cat_y0 + i] = _pad(f"{cat_left_margin}{c_ln}", w)

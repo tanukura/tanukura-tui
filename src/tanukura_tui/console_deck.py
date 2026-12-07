@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from tanukura_tui.braille_art import BraillePreview
 from tanukura_tui.canvas import default_role_sgr
 from tanukura_tui.cartridge import (
     DEVICE_LED_HEX,
@@ -83,6 +84,7 @@ __all__ = [
     "render_cheat_browser",
     "render_console_deck",
     "render_console_menu",
+    "render_template_preview_bento",
 ]
 
 
@@ -1276,6 +1278,77 @@ def render_active_cart_callout(
     return _bento_box("機", "ACTIVE CARTRIDGE · ROM GENIE", [row1, row2], box_w, active=state.booted)
 
 
+def render_template_preview_bento(
+    cheat: CheatCode,
+    preview: BraillePreview,
+    box_w: int,
+) -> list[str]:
+    """Render a compact `画 TEMPLATE PREVIEW` Bento displaying 3-point triangulated Braille art."""
+    inner_w = max(20, int(box_w) - 4)
+    theme = get_active_theme()
+    cream = fg_hex(theme.cream)
+    red = fg_hex(theme.primary)
+    blue = fg_hex(_CHEAT_BLUE_HEX)
+    muted = default_role_sgr("muted")
+
+    t0, t1, t2 = preview.triad_rgb
+    h0, h1, h2 = preview.triad_hex
+    swatches = (
+        f"\x1b[38;2;{t0[0]};{t0[1]};{t0[2]}m■ {h0}{ANSI_RESET}  "
+        f"\x1b[38;2;{t1[0]};{t1[1]};{t1[2]}m■ {h1}{ANSI_RESET}  "
+        f"\x1b[38;2;{t2[0]};{t2[1]};{t2[2]}m■ {h2}{ANSI_RESET}"
+    )
+    pr, pg, pb = preview.prominent_rgb
+    dom_swatch = f"\x1b[38;2;{pr};{pg};{pb}m■ {preview.prominent_hex}{ANSI_RESET}"
+
+    art_w = preview.cols
+    side_info = inner_w >= art_w + 26
+    body: list[str] = []
+
+    if side_info:
+        gap = 3
+        info_w = max(20, inner_w - art_w - gap)
+        sz = f" · ~{cheat.size_gb:.1f} GB" if cheat.size_gb > 0 else ""
+        info_rows: list[str] = [
+            f"{ANSI_BOLD}{blue}{cheat.code}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  {ANSI_BOLD}{cream}{cheat.name}{ANSI_NORMAL_INTENSITY}{ANSI_RESET}",
+            f"{muted}[{cheat.group}]{sz} · {cheat.placement.label}{ANSI_RESET}",
+            "",
+            f"{ANSI_BOLD}{red}3-PT TRIAD{ANSI_NORMAL_INTENSITY}{ANSI_RESET}  {swatches}",
+            f"{muted}PROMINENT   {dom_swatch}{muted} · {preview.cols * 2}×{preview.rows * 4} braille{ANSI_RESET}",
+            "",
+        ]
+        if cheat.primary_model_alias:
+            extra = f" (+{len(cheat.models) - 1})" if len(cheat.models) > 1 else ""
+            info_rows.append(f"{muted}MODEL       {cream}{cheat.primary_model_alias}{extra}{ANSI_RESET}")
+        if cheat.description:
+            # Wrap description across up to 2 clean lines inside `info_w`
+            desc = cheat.description.strip()
+            cap = max(16, info_w)
+            if len(desc) <= cap:
+                info_rows.append(f"{muted}{desc}{ANSI_RESET}")
+            else:
+                split = desc.rfind(" ", 0, cap)
+                if split < cap // 2:
+                    split = cap
+                info_rows.append(f"{muted}{desc[:split].strip()}{ANSI_RESET}")
+                rest = desc[split:].strip()
+                if rest:
+                    info_rows.append(f"{muted}{rest[:cap]}{ANSI_RESET}")
+
+        total_rows = max(len(preview.lines), len(info_rows))
+        for i in range(total_rows):
+            a_ln = preview.lines[i] if i < len(preview.lines) else (" " * art_w)
+            i_ln = info_rows[i] if i < len(info_rows) else ""
+            body.append(_pad(f"{_pad(a_ln, art_w)}{' ' * gap}{_pad(i_ln, info_w)}", inner_w))
+    else:
+        left_pad = " " * max(0, (inner_w - art_w) // 2)
+        for a_ln in preview.lines:
+            body.append(_pad(f"{left_pad}{a_ln}", inner_w))
+        body.append(_pad(f"{swatches}  {muted}· {cheat.code} {cheat.name}{ANSI_RESET}", inner_w))
+
+    return _bento_box("画", f"TEMPLATE PREVIEW · {cheat.code}", body, box_w, active=False)
+
+
 class TtsPanel:
     """Dedicated `TTS` (`TANUKURA TENSOR SYSTEM`) drawer tab floating over the continuous Wagara canvas.
 
@@ -1283,15 +1356,18 @@ class TtsPanel:
     - Top-left: `機 TANUKURA TENSOR SYSTEM` (Cartridge + permanent ROM Genie + Console + stack readout)
     - Top-right: `選 MENU`
     - Bottom: `秘 ROM GENIE · CHEAT CODES` (searchable, grouped, hot-swappable Cheat Code browser)
+    - Under ROM Genie: `画 TEMPLATE PREVIEW` (3-point color-triangulated Braille image when available)
     """
 
     def __init__(
         self,
         deck: ConsoleDeckState | None = None,
         *,
+        preview_provider: Callable[[CartridgeSpec, CheatCode, int, int], BraillePreview | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.deck = deck if deck is not None else ConsoleDeckState(clock=clock)
+        self._preview_provider = preview_provider
         self._clock = clock
 
     @property
@@ -1345,10 +1421,30 @@ class TtsPanel:
         top_push = 1 if h >= 6 else 0
         gap = 1 if get_bento_spacing() in ("compact", "normal") else max(1, get_bento_gap_rows(h))
         top_block_h = len(deck_box) if side_menu else (len(deck_box) + gap + len(menu_box))
-        remaining_h = max(8, h - top_push - top_block_h - gap - 2)
+
+        # Resolve optional 3-point triangulated Braille preview for the highlighted/active Cheat Code
+        preview_box: list[str] = []
+        if self._preview_provider is not None and self.deck.inserted is not None:
+            spec = self.deck.inserted
+            filtered = self.deck.filtered_cheats()
+            if self.deck.focus_zone == "cheats" and 0 <= self.deck.cheat_index < len(filtered):
+                preview_cheat = filtered[self.deck.cheat_index]
+            else:
+                preview_cheat = spec.active_cheat
+            if preview_cheat is not None:
+                art_cols = min(40, max(20, (cheat_w - 8) // 2))
+                try:
+                    prev = self._preview_provider(spec, preview_cheat, art_cols, 9)
+                except Exception:  # noqa: BLE001
+                    prev = None
+                if prev is not None and prev.lines:
+                    preview_box = render_template_preview_bento(preview_cheat, prev, cheat_w)
+
+        preview_reserve = (len(preview_box) + gap) if preview_box else 0
+        remaining_h = max(8, h - top_push - top_block_h - gap - preview_reserve - 2)
         cheat_box = render_cheat_browser(self.deck, cheat_w, max_body_rows=min(18, remaining_h))
 
-        total_rows = max(h, top_push + top_block_h + gap + len(cheat_box))
+        total_rows = max(h, top_push + top_block_h + gap + len(cheat_box) + preview_reserve)
         spacer = " " * w
         left_margin = " " * pad_left
         mid_gap = " " * gap_cols
@@ -1373,12 +1469,20 @@ class TtsPanel:
                 lines[menu_y0 + i] = _pad(f"{left_margin}{m_line}", w)
             protected.append((pad_left, menu_y0, box_w, len(menu_box)))
 
-        # Paint bottom ROM GENIE · CHEAT CODES Bento
+        # Paint ROM GENIE · CHEAT CODES Bento
         cheat_y0 = top_push + top_block_h + gap
         for i, c_line in enumerate(cheat_box):
             if cheat_y0 + i < len(lines):
                 lines[cheat_y0 + i] = _pad(f"{left_margin}{c_line}", w)
         protected.append((pad_left, cheat_y0, cheat_w, len(cheat_box)))
+
+        # Paint Braille Template Preview directly under ROM Genie when available
+        if preview_box:
+            prev_y0 = cheat_y0 + len(cheat_box) + gap
+            for i, p_line in enumerate(preview_box):
+                if prev_y0 + i < len(lines):
+                    lines[prev_y0 + i] = _pad(f"{left_margin}{p_line}", w)
+            protected.append((pad_left, prev_y0, cheat_w, len(preview_box)))
 
         if origin is not None:
             lines = apply_canvas_circle_pattern(
