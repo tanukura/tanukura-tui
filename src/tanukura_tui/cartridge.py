@@ -44,6 +44,7 @@ from tanukura_tui.rom_genie import (
     builtin_dsf_v41_gb10_cheat_codes,
     builtin_forma_cheat_codes,
     builtin_samurai_cheat_codes,
+    builtin_unsloth_cheat_codes,
     default_cheat_codes_for_application,
     generate_cheat_hex_code,
     normalize_cheat_hex_code,
@@ -59,14 +60,15 @@ WORKFLOW_LABELS: dict[str, str] = {
     "single-node": "SINGLE NODE",
 }
 
-APPLICATIONS: tuple[str, ...] = ("", "comfyui", "forma")
+APPLICATIONS: tuple[str, ...] = ("", "comfyui", "forma", "unsloth")
 APPLICATION_LABELS: dict[str, str] = {
     "": "NONE",
     "comfyui": "COMFYUI",
     "forma": "FORMA",
+    "unsloth": "UNSLOTH",
 }
 
-ENGINES: tuple[str, ...] = ("tensorfold", "vllm", "lmstudio", "comfyui", "forma")
+ENGINES: tuple[str, ...] = ("tensorfold", "vllm", "lmstudio", "comfyui", "forma", "unsloth")
 
 SHELL_COLORS: dict[str, str] = {
     "vermilion": "#E63946",
@@ -113,6 +115,7 @@ __all__ = [
     "builtin_easel_comfyui",
     "builtin_forma_forge",
     "builtin_samurai_katana",
+    "builtin_unsloth_forge",
     "cartridge_from_toml",
     "cartridge_slug",
     "cartridge_to_toml",
@@ -709,6 +712,67 @@ def builtin_dsf_v41_gb10() -> CartridgeSpec:
                     ("model_key", "dsv41-1017-exl3"),
                     ("enable_thinking", "false"),
                 ),
+            ),
+        ),
+        safety=CartridgeSafety(
+            preserve_warm_cluster=True,
+            vram_margin_gb=1.5,
+        ),
+        cheat_codes=codes,
+        active_cheat_code=codes[0].code,
+        builtin=True,
+    )
+
+
+def builtin_unsloth_forge() -> CartridgeSpec:
+    """Built-in standalone Unsloth Fine-Tuning & Canon Manifest Foundry cartridge (`UNSLOTH-FORGE`).
+
+    Trains domain-grounded, character-consistent, or schema-constrained small models (0.6B–8B QLoRA,
+    bf16 LoRA, GRPO, DPO) using centralized Model Vault weights, an optional OpenAI-compatible Teacher
+    endpoint for synthetic dataset generation & adversarial evaluation, and hot-swappable GGUF LoRA export.
+    """
+    codes = builtin_unsloth_cheat_codes()
+    return CartridgeSpec(
+        name="UNSLOTH-FORGE",
+        cart_id="unsloth-forge",
+        workflow="single-node",
+        application="unsloth",
+        description=(
+            "Unsloth Fine-Tuning Foundry: QLoRA / GRPO student trainer + Canon Manifest integrity engine + "
+            "optional Teacher synthesis & hot-swappable GGUF LoRA export."
+        ),
+        shell_color="jade",
+        roles=(
+            CartridgeRole(
+                role="trainer",
+                model="Qwen3-4B-Instruct-2507",
+                target="spire-gpu",
+                engine="unsloth",
+                endpoint="wsl://NVIDIA-Workbench/unsloth",
+                context_length=4096,
+                max_tokens=1024,
+                concurrency=1,
+                thinking=True,
+                structured_output=True,
+                extra_params=(
+                    ("method", "sft_qlora"),
+                    ("quant", "4bit-nf4"),
+                    ("train_on_responses_only", "true"),
+                    ("export_format", "gguf_lora"),
+                ),
+            ),
+            CartridgeRole(
+                role="teacher",
+                model="DeepSeek-V4.1-Flash-1017",
+                target="spark-tp2",
+                engine="tensorfold",
+                endpoint="http://192.168.1.149:8888/v1",
+                context_length=131072,
+                max_tokens=4096,
+                concurrency=4,
+                thinking=False,
+                structured_output=True,
+                extra_params=(("read_only_inference", "true"),),
             ),
         ),
         safety=CartridgeSafety(

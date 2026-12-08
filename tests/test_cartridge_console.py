@@ -1509,4 +1509,90 @@ def test_console_deck_state_change_callback_and_snapshot_lifecycle(tmp_path) -> 
     assert snapshots[-1]["power_state"] == "empty"
 
 
+def test_unsloth_forge_cart_rom_genie_workshop_and_manifest_prompt(tmp_path) -> None:
+    """`UNSLOTH-FORGE` persists cleanly, exposes Unsloth Workshop knobs & auto-prompts downloads when base weights are missing."""
+    from tanukura_tui.cartridge import builtin_unsloth_forge
+    from tanukura_tui.rom_genie import (
+        CheatModelDep,
+        ModelPipelinePlan,
+        ModelResolutionItem,
+        default_cheat_codes_for_application,
+    )
+
+    lib = CartridgeLibrary(tmp_path)
+    cart = builtin_unsloth_forge()
+    assert cart.application == "unsloth"
+    assert cart.safety.preserve_warm_cluster is True
+    assert len(cart.cheat_codes) == 8
+    assert len(default_cheat_codes_for_application("unsloth")) == 8
+
+    # Persist to TOML & reload losslessly
+    lib.save(cart)
+    reloaded = CartridgeLibrary(tmp_path).get(cart.cart_id)
+    assert reloaded is not None
+    assert reloaded.application == "unsloth"
+    assert len(reloaded.cheat_codes) == 8
+
+    # ROM Genie Workshop renders dedicated Unsloth knobs & persists edits
+    deck = ConsoleDeckState(library=lib)
+    rg = RomGeniePanel(deck=deck, library=lib)
+    rg.selected_cart_id = cart.cart_id
+    rg.focused = True
+    rg.focus_zone = "workshop"
+
+    field_keys = [f.key for f in rg._fields()]
+    assert "unsloth_base_model" in field_keys
+    assert "unsloth_method" in field_keys
+    assert "unsloth_quant" in field_keys
+    assert "unsloth_lora_r" in field_keys
+    assert "unsloth_export" in field_keys
+    assert "unsloth_role" in field_keys
+
+    # Cycle base_model, method, and lora_r and verify persistence in `.cart.toml`
+    rg.cursor = field_keys.index("unsloth_base_model")
+    assert rg.handle_key("right") == "edit"
+    rg.cursor = field_keys.index("unsloth_method")
+    assert rg.handle_key("right") == "edit"
+    rg.cursor = field_keys.index("unsloth_lora_r")
+    assert rg.handle_key("right") == "edit"
+
+    updated_cart = lib.get(cart.cart_id)
+    assert updated_cart is not None
+    active_c = updated_cart.cheat_by_code(cart.active_cheat_code)
+    assert active_c is not None
+    assert active_c.setting("base_model") != "Qwen3-4B-Instruct-2507"
+    assert active_c.setting("method") == "sft_lora_bf16"
+    assert active_c.setting("lora_r") == "64"
+    assert active_c.setting("lora_alpha") == "64"
+    assert active_c.models[0].name == active_c.setting("base_model")
+
+    # ConsoleDeckState automatically opens the download prompt for `application == "unsloth"` when base model is missing!
+    missing_dep = CheatModelDep("unsloth/Qwen3-1.7B", "llm/safetensors", url="https://huggingface.co/unsloth/Qwen3-1.7B", size_gb=3.4)
+    fake_plan = ModelPipelinePlan(
+        cart_id=cart.cart_id,
+        cheat_code=cart.active_cheat_code,
+        vault_root=str(tmp_path),
+        vault_free_gb=500.0,
+        vault_total_gb=1000.0,
+        required_download_gb=3.4,
+        has_disk_space=True,
+        items=(
+            ModelResolutionItem(
+                dep=missing_dep,
+                status="missing",
+                vault_path=str(tmp_path / "llm" / "safetensors" / "Qwen3" / "Qwen3-1.7B"),
+                size_gb=3.4,
+                message="not in vault",
+            ),
+        ),
+        summary="1 missing (~3.4G) — confirm download?",
+    )
+    deck_prompt = ConsoleDeckState(library=lib, on_resolve_models=lambda _s, _c: fake_plan)
+    deck_prompt.insert(cart)
+    assert deck_prompt.download_job is not None
+    assert deck_prompt.download_job.stage == "confirm"
+    assert deck_prompt.download_job.cart_id == cart.cart_id
+
+
+
 

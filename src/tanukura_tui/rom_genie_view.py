@@ -49,6 +49,14 @@ from tanukura_tui.rom_genie import (
     LLM_TEMPERATURE_PRESETS,
     LLM_TOP_P_PRESETS,
     SPARK_ATTENTIONS,
+    UNSLOTH_BASE_MODEL_PRESETS,
+    UNSLOTH_EPOCH_PRESETS,
+    UNSLOTH_EXPORT_PRESETS,
+    UNSLOTH_LORA_RANK_PRESETS,
+    UNSLOTH_LR_PRESETS,
+    UNSLOTH_METHOD_PRESETS,
+    UNSLOTH_QUANT_PRESETS,
+    UNSLOTH_SEQ_LEN_PRESETS,
     CheatCode,
     CheatModelDep,
     GeneratedOutput,
@@ -361,7 +369,7 @@ class RomGeniePanel:
                 self.status_message = f"★ ARMED {cheat.code} · {cheat.name} ({cheat.placement.label})"
         else:
             self.status_message = f"★ SAVED ACTIVE {cheat.code} on {updated.name} ({cheat.placement.label})"
-            if self.deck is not None and updated.application == "comfyui":
+            if self.deck is not None and updated.application in ("comfyui", "unsloth"):
                 self.deck._dismissed_manifest_key = None
                 self.deck.check_active_manifest(spec=updated, cheat=cheat, force=False)
         return cheat
@@ -429,8 +437,30 @@ class RomGeniePanel:
 
     # -- workshop fields & keys ----------------------------------------------
     @staticmethod
+    def _is_unsloth_cart(cart: CartridgeSpec | None) -> bool:
+        return cart is not None and cart.application == "unsloth"
+
+    @staticmethod
     def _is_llm_cart(cart: CartridgeSpec | None) -> bool:
-        return cart is not None and cart.application != "comfyui"
+        return cart is not None and cart.application not in ("comfyui", "unsloth")
+
+    def _unsloth_model_choices(self, cheat: CheatCode | None) -> list[str]:
+        seen: list[str] = []
+
+        def _add(val: str) -> None:
+            clean = str(val or "").strip()
+            if clean and clean not in seen:
+                seen.append(clean)
+
+        if cheat is not None:
+            _add(cheat.setting("base_model"))
+            for dep in cheat.models:
+                _add(dep.name)
+        for preset in UNSLOTH_BASE_MODEL_PRESETS:
+            _add(preset)
+        for m in self.models:
+            _add(m)
+        return seen or list(UNSLOTH_BASE_MODEL_PRESETS)
 
     def _model_choices(
         self,
@@ -565,7 +595,37 @@ class RomGeniePanel:
         ]
         if cheat is not None:
             plc = cheat.placement
-            if self._is_llm_cart(cart):
+            if self._is_unsloth_cart(cart):
+                u_base = cheat.setting("base_model", "Qwen3-4B-Instruct-2507")
+                u_method = cheat.setting("method", "sft_qlora")
+                u_quant = cheat.setting("quant", "4bit-nf4")
+                u_rank = cheat.setting("lora_r", "32")
+                u_seq = self._fmt_ctx(cheat.setting("max_seq_len", "2048"))
+                u_resp = cheat.setting("train_on_responses_only", "true").lower() in ("1", "true", "yes", "on")
+                u_think = cheat.setting("think_tags", "true").lower() in ("1", "true", "yes", "on")
+                u_lr = cheat.setting("learning_rate", "2e-4")
+                u_ep = cheat.setting("epochs", "2")
+                u_exp = cheat.setting("export_format", "gguf_lora")
+                u_role = cheat.setting("canon_role", "general")
+                u_teacher = cheat.setting("teacher_model", "DeepSeek-V4.1-Flash-1017")
+                fields.extend(
+                    [
+                        _GenieField("placement", "placement mode", "cycle", plc.label),
+                        _GenieField("unsloth_base_model", "base model", "cycle", u_base),
+                        _GenieField("unsloth_method", "train method", "cycle", u_method),
+                        _GenieField("unsloth_quant", "quantization", "cycle", u_quant),
+                        _GenieField("unsloth_lora_r", "lora rank (r)", "cycle", u_rank),
+                        _GenieField("unsloth_seq_len", "max seq len", "cycle", u_seq),
+                        _GenieField("unsloth_responses_only", "mask prompt loss", "bool", "ON" if u_resp else "OFF"),
+                        _GenieField("unsloth_think_tags", "<thought> tags", "bool", "ON" if u_think else "OFF"),
+                        _GenieField("unsloth_lr", "learning rate", "cycle", u_lr),
+                        _GenieField("unsloth_epochs", "epochs", "cycle", u_ep),
+                        _GenieField("unsloth_export", "export format", "cycle", u_exp),
+                        _GenieField("unsloth_role", "canon role", "cycle", u_role),
+                        _GenieField("unsloth_teacher", "teacher model", "cycle", u_teacher),
+                    ]
+                )
+            elif self._is_llm_cart(cart):
                 prim_model = self._llm_param(cart, cheat, "primary_model")
                 prim_host = self._llm_param(cart, cheat, "primary_host")
                 sec_model = self._llm_param(cart, cheat, "secondary_model")
@@ -672,6 +732,106 @@ class RomGeniePanel:
                 return updated
 
             self._update_cheat(_apply_placement)
+            return "edit"
+        if k == "unsloth_base_model":
+            def _set_u_base(c: CheatCode) -> CheatCode:
+                choices = self._unsloth_model_choices(c)
+                cur_val = c.setting("base_model", choices[0])
+                nxt = str(self._step(choices, cur_val, delta))
+                repo_map = {
+                    "Qwen3-4B-Instruct-2507": ("Qwen/Qwen3-4B-Instruct-2507", 7.6),
+                    "Qwen2.5-Coder-7B-Instruct": ("Qwen/Qwen2.5-Coder-7B-Instruct", 14.5),
+                    "unsloth/Qwen3-1.7B": ("unsloth/Qwen3-1.7B", 3.4),
+                    "unsloth/Qwen3-0.6B": ("unsloth/Qwen3-0.6B", 1.2),
+                    "unsloth/Llama-3.2-3B-Instruct": ("unsloth/Llama-3.2-3B-Instruct", 6.4),
+                    "unsloth/gemma-3-4b-it": ("unsloth/gemma-3-4b-it", 8.0),
+                }
+                hf_repo, est_gb = repo_map.get(nxt, (nxt if "/" in nxt else "", 4.0))
+                url = f"https://huggingface.co/{hf_repo}" if hf_repo else ""
+                updated = c.with_settings({"base_model": nxt, "hf_repo": hf_repo})
+                cur_dep = updated.models[0] if updated.models else CheatModelDep(nxt, "llm/safetensors")
+                return replace(
+                    updated,
+                    size_gb=est_gb,
+                    models=(replace(cur_dep, name=nxt, directory="llm/safetensors", url=url, size_gb=est_gb), *updated.models[1:]),
+                )
+
+            self._update_cheat(_set_u_base)
+            return "edit"
+        if k == "unsloth_method":
+            self._update_cheat(
+                lambda c: c.with_setting("method", str(self._step(UNSLOTH_METHOD_PRESETS, c.setting("method", "sft_qlora"), delta)))
+            )
+            return "edit"
+        if k == "unsloth_quant":
+            self._update_cheat(
+                lambda c: c.with_setting("quant", str(self._step(UNSLOTH_QUANT_PRESETS, c.setting("quant", "4bit-nf4"), delta)))
+            )
+            return "edit"
+        if k == "unsloth_lora_r":
+            def _set_rank(c: CheatCode) -> CheatCode:
+                nxt = str(self._step(UNSLOTH_LORA_RANK_PRESETS, c.setting("lora_r", "32"), delta))
+                return c.with_settings({"lora_r": nxt, "lora_alpha": nxt})
+
+            self._update_cheat(_set_rank)
+            return "edit"
+        if k == "unsloth_seq_len":
+            self._update_cheat(
+                lambda c: c.with_setting("max_seq_len", str(self._step(UNSLOTH_SEQ_LEN_PRESETS, c.setting("max_seq_len", "2048"), delta)))
+            )
+            return "edit"
+        if k == "unsloth_responses_only":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "train_on_responses_only",
+                    "false" if c.setting("train_on_responses_only", "true").lower() in ("1", "true", "yes", "on") else "true",
+                )
+            )
+            return "edit"
+        if k == "unsloth_think_tags":
+            self._update_cheat(
+                lambda c: c.with_setting(
+                    "think_tags",
+                    "false" if c.setting("think_tags", "true").lower() in ("1", "true", "yes", "on") else "true",
+                )
+            )
+            return "edit"
+        if k == "unsloth_lr":
+            self._update_cheat(
+                lambda c: c.with_setting("learning_rate", str(self._step(UNSLOTH_LR_PRESETS, c.setting("learning_rate", "2e-4"), delta)))
+            )
+            return "edit"
+        if k == "unsloth_epochs":
+            self._update_cheat(
+                lambda c: c.with_setting("epochs", str(self._step(UNSLOTH_EPOCH_PRESETS, c.setting("epochs", "2"), delta)))
+            )
+            return "edit"
+        if k == "unsloth_export":
+            self._update_cheat(
+                lambda c: c.with_setting("export_format", str(self._step(UNSLOTH_EXPORT_PRESETS, c.setting("export_format", "gguf_lora"), delta)))
+            )
+            return "edit"
+        if k == "unsloth_role":
+            roles = (
+                "persona_actor",
+                "companion_lora",
+                "event_scribe",
+                "continuity_auditor",
+                "pacing_director",
+                "scenario_generator",
+                "intent_parser",
+                "grpo_guard",
+                "general",
+            )
+            self._update_cheat(
+                lambda c: c.with_setting("canon_role", str(self._step(roles, c.setting("canon_role", "persona_actor"), delta)))
+            )
+            return "edit"
+        if k == "unsloth_teacher":
+            teachers = ("DeepSeek-V4.1-Flash-1017", "none (local-only)")
+            self._update_cheat(
+                lambda c: c.with_setting("teacher_model", str(self._step(teachers, c.setting("teacher_model", teachers[0]), delta)))
+            )
             return "edit"
         if k == "primary_model":
             def _set_primary_model(c: CheatCode) -> CheatCode:

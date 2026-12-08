@@ -55,6 +55,14 @@ __all__ = [
     "LLM_TOP_P_PRESETS",
     "MODEL_DISPLAY_ALIASES",
     "SPARK_ATTENTIONS",
+    "UNSLOTH_BASE_MODEL_PRESETS",
+    "UNSLOTH_EPOCH_PRESETS",
+    "UNSLOTH_EXPORT_PRESETS",
+    "UNSLOTH_LORA_RANK_PRESETS",
+    "UNSLOTH_LR_PRESETS",
+    "UNSLOTH_METHOD_PRESETS",
+    "UNSLOTH_QUANT_PRESETS",
+    "UNSLOTH_SEQ_LEN_PRESETS",
     "VRAM_HOSTS",
     "CheatAgentInterface",
     "CheatCode",
@@ -71,6 +79,7 @@ __all__ = [
     "builtin_dsf_v41_gb10_cheat_codes",
     "builtin_forma_cheat_codes",
     "builtin_samurai_cheat_codes",
+    "builtin_unsloth_cheat_codes",
     "comfyui_local_agent_interface",
     "default_cheat_codes_for_application",
     "forma_local_agent_interface",
@@ -85,6 +94,7 @@ __all__ = [
     "sparks_tp2_agent_interface",
     "search_cheat_codes",
     "sort_cheat_codes",
+    "unsloth_local_agent_interface",
 ]
 
 ICONIC_GENIE_HALF_WORDS: tuple[str, ...] = (
@@ -1574,6 +1584,250 @@ def builtin_dsf_v41_gb10_cheat_codes() -> tuple[CheatCode, ...]:
     )
 
 
+def unsloth_local_agent_interface() -> CheatAgentInterface:
+    """Default local/hybrid agent interface for Unsloth training & Canon Manifest studio."""
+    return CheatAgentInterface(
+        protocol="unsloth-cli+mcp",
+        scope="local-lan",
+        api_base="http://127.0.0.1:8760",
+        endpoints=(
+            "unsloth_prepare",
+            "unsloth_canon_validate",
+            "unsloth_synth_dataset",
+            "unsloth_train",
+            "unsloth_eval",
+        ),
+        mcp_command="tanukura-bento unsloth-studio",
+        auth_mode="none-local",
+        callers="host-pc,local-agents,teacher-openai-http",
+    )
+
+
+UNSLOTH_METHOD_PRESETS: tuple[str, ...] = ("sft_qlora", "sft_lora_bf16", "grpo", "dpo")
+UNSLOTH_QUANT_PRESETS: tuple[str, ...] = ("4bit-nf4", "bf16", "fp8")
+UNSLOTH_LORA_RANK_PRESETS: tuple[str, ...] = ("8", "16", "32", "64")
+UNSLOTH_SEQ_LEN_PRESETS: tuple[str, ...] = ("1024", "2048", "4096", "8192")
+UNSLOTH_LR_PRESETS: tuple[str, ...] = ("2e-4", "1e-4", "5e-5", "2e-5", "5e-6")
+UNSLOTH_EPOCH_PRESETS: tuple[str, ...] = ("1", "2", "3", "5")
+UNSLOTH_EXPORT_PRESETS: tuple[str, ...] = ("gguf_lora", "lora_safetensors", "merged_gguf_q4_k_m", "merged_16bit")
+UNSLOTH_BASE_MODEL_PRESETS: tuple[str, ...] = (
+    "Qwen3-4B-Instruct-2507",
+    "unsloth/Qwen3-1.7B",
+    "unsloth/Qwen3-0.6B",
+    "Qwen2.5-Coder-7B-Instruct",
+    "unsloth/Llama-3.2-3B-Instruct",
+    "unsloth/gemma-3-4b-it",
+)
+
+
+def builtin_unsloth_cheat_codes() -> tuple[CheatCode, ...]:
+    """Built-in standalone ROM Genie training recipe presets for `UNSLOTH-FORGE`.
+
+    Designed for general-purpose domain-grounded & multi-LoRA model fine-tuning (shared base model
+    in VRAM + hot-swappable task adapters), completely independent of any specific project.
+    """
+    iface = unsloth_local_agent_interface()
+    plc_hybrid = placement_preset("hybrid-5060ti-sparks")
+    plc_local = placement_preset("local-5060ti")
+
+    def _recipe(
+        *,
+        code: str,
+        name: str,
+        group: str,
+        template_id: str,
+        description: str,
+        base_model: str,
+        hf_repo: str,
+        size_gb: float,
+        canon_role: str,
+        method: str = "sft_qlora",
+        quant: str = "4bit-nf4",
+        lora_r: str = "32",
+        max_seq_len: str = "2048",
+        train_on_responses_only: str = "true",
+        think_tags: str = "true",
+        learning_rate: str = "2e-4",
+        epochs: str = "2",
+        export_format: str = "gguf_lora",
+        gbnf_schema: str = "",
+        plc: CheatComputePlacement = plc_hybrid,
+    ) -> CheatCode:
+        return CheatCode(
+            code=code,
+            name=name,
+            group=group,
+            template_id=template_id,
+            description=description,
+            models=(
+                CheatModelDep(
+                    base_model,
+                    "llm/safetensors",
+                    url=f"https://huggingface.co/{hf_repo}",
+                    size_gb=size_gb,
+                ),
+            ),
+            size_gb=size_gb,
+            settings=(
+                ("base_model", base_model),
+                ("hf_repo", hf_repo),
+                ("method", method),
+                ("quant", quant),
+                ("lora_r", lora_r),
+                ("lora_alpha", lora_r),
+                ("max_seq_len", max_seq_len),
+                ("train_on_responses_only", train_on_responses_only),
+                ("think_tags", think_tags),
+                ("learning_rate", learning_rate),
+                ("epochs", epochs),
+                ("batch_size", "2"),
+                ("grad_accum", "4"),
+                ("export_format", export_format),
+                ("canon_role", canon_role),
+                ("gbnf_schema", gbnf_schema),
+                ("teacher_model", "DeepSeek-V4.1-Flash-1017"),
+                ("teacher_endpoint", "http://192.168.1.149:8888/v1"),
+                ("synth_rows", "500"),
+            ),
+            placement=plc,
+            agent_interface=iface,
+        )
+
+    return (
+        _recipe(
+            code="1991-A100",
+            name="Multi-Persona Character Actor (SFT QLoRA)",
+            group="Dialogue",
+            template_id="unsloth_multi_persona_actor",
+            description="Single base model obeying structured character sheets, voice quirks & negative knowledge boundaries.",
+            base_model="Qwen3-4B-Instruct-2507",
+            hf_repo="Qwen/Qwen3-4B-Instruct-2507",
+            size_gb=7.6,
+            canon_role="persona_actor",
+            lora_r="32",
+            max_seq_len="2048",
+            think_tags="true",
+            export_format="gguf_lora",
+        ),
+        _recipe(
+            code="6502-C010",
+            name="Specialist / Companion Hot-Swap LoRA",
+            group="Dialogue",
+            template_id="unsloth_companion_lora",
+            description="Compact 15–30 MB hot-swappable LoRA adapter for a recurring persona over a shared frozen base.",
+            base_model="Qwen3-4B-Instruct-2507",
+            hf_repo="Qwen/Qwen3-4B-Instruct-2507",
+            size_gb=7.6,
+            canon_role="companion_lora",
+            lora_r="16",
+            max_seq_len="2048",
+            think_tags="true",
+            epochs="3",
+            export_format="gguf_lora",
+        ),
+        _recipe(
+            code="001E-5C01",
+            name="World-Event Scribe (State Extractor)",
+            group="Memory",
+            template_id="unsloth_event_scribe",
+            description="Background state extractor turning dialogue & logs into deterministic JSON world-state mutations.",
+            base_model="unsloth/Qwen3-1.7B",
+            hf_repo="unsloth/Qwen3-1.7B",
+            size_gb=3.4,
+            canon_role="event_scribe",
+            lora_r="16",
+            max_seq_len="2048",
+            think_tags="false",
+            gbnf_schema="world_state",
+            export_format="gguf_lora",
+        ),
+        _recipe(
+            code="1337-A0D1",
+            name="Continuity & Canon Auditor",
+            group="Memory",
+            template_id="unsloth_continuity_auditor",
+            description="Audits scripts, quests, or runtime dialogue against a Canon Manifest knowledge graph for contradictions.",
+            base_model="Qwen3-4B-Instruct-2507",
+            hf_repo="Qwen/Qwen3-4B-Instruct-2507",
+            size_gb=7.6,
+            canon_role="continuity_auditor",
+            lora_r="32",
+            max_seq_len="4096",
+            think_tags="true",
+            gbnf_schema="continuity_report",
+            export_format="gguf_lora",
+        ),
+        _recipe(
+            code="7FFF-D100",
+            name="Dynamic Pacing Director",
+            group="Systems",
+            template_id="unsloth_pacing_director",
+            description="Maps live simulation telemetry to strict JSON pacing directives with low-latency inference.",
+            base_model="unsloth/Qwen3-1.7B",
+            hf_repo="unsloth/Qwen3-1.7B",
+            size_gb=3.4,
+            canon_role="pacing_director",
+            lora_r="16",
+            max_seq_len="1024",
+            think_tags="false",
+            gbnf_schema="director_action",
+            export_format="gguf_lora",
+            plc=plc_local,
+        ),
+        _recipe(
+            code="CAFE-0900",
+            name="Grounded Scenario & Quest Generator",
+            group="Systems",
+            template_id="unsloth_scenario_generator",
+            description="Generates grounded, solvable structured scenarios strictly referencing valid Canon Manifest entity IDs.",
+            base_model="Qwen3-4B-Instruct-2507",
+            hf_repo="Qwen/Qwen3-4B-Instruct-2507",
+            size_gb=7.6,
+            canon_role="scenario_generator",
+            lora_r="32",
+            max_seq_len="4096",
+            think_tags="true",
+            gbnf_schema="scenario_spec",
+            export_format="gguf_lora",
+        ),
+        _recipe(
+            code="BEEF-0500",
+            name="Intent & Command Parser (Tool Calling)",
+            group="Systems",
+            template_id="unsloth_intent_parser",
+            description="Ultra-fast 0.6B parser translating free-form user commands into strict engine JSON calls (~15–30ms).",
+            base_model="unsloth/Qwen3-0.6B",
+            hf_repo="unsloth/Qwen3-0.6B",
+            size_gb=1.2,
+            canon_role="intent_parser",
+            lora_r="16",
+            max_seq_len="1024",
+            think_tags="false",
+            gbnf_schema="engine_command",
+            export_format="merged_gguf_q4_k_m",
+            plc=plc_local,
+        ),
+        _recipe(
+            code="F00D-6800",
+            name="GRPO Canon & Schema Reward Guard",
+            group="RL / Align",
+            template_id="unsloth_grpo_canon_guard",
+            description="Unsloth GRPO reinforcement tuning with deterministic Canon Manifest & JSON schema reward functions.",
+            base_model="Qwen3-4B-Instruct-2507",
+            hf_repo="Qwen/Qwen3-4B-Instruct-2507",
+            size_gb=7.6,
+            canon_role="grpo_guard",
+            method="grpo",
+            lora_r="32",
+            max_seq_len="2048",
+            think_tags="true",
+            learning_rate="2e-5",
+            epochs="1",
+            export_format="gguf_lora",
+        ),
+    )
+
+
 def default_cheat_codes_for_application(application: str, *, cart_id: str = "") -> tuple[CheatCode, ...]:
     """Return built-in ROM Genie Cheat Codes matching an application or built-in cartridge."""
     app = (application or "").strip().lower()
@@ -1582,6 +1836,8 @@ def default_cheat_codes_for_application(application: str, *, cart_id: str = "") 
         return builtin_comfyui_cheat_codes()
     if app == "forma" or cid == "forma-forge":
         return builtin_forma_cheat_codes()
+    if app == "unsloth" or cid in ("unsloth", "unsloth-forge"):
+        return builtin_unsloth_cheat_codes()
     if cid == "samurai-katana":
         return builtin_samurai_cheat_codes()
     if cid == "dsf-v4-1-1017-x2-gb10":

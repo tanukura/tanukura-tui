@@ -269,8 +269,8 @@ class ConsoleDeckState:
         active = cheat if cheat is not None else (cart.active_cheat if cart is not None else None)
         if cart is None or active is None or self._on_resolve_models is None:
             return None
-        # Only auto-prompt file downloads for application carts that declare file model deps (e.g. ComfyUI).
-        if not force and cart.application != "comfyui":
+        # Auto-prompt downloads for application carts that declare vault model deps (`comfyui` & `unsloth`).
+        if not force and cart.application not in ("comfyui", "unsloth"):
             return None
         # Never clobber an actively running download job.
         if self.download_job is not None and self.download_job.is_active:
