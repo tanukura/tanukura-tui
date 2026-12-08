@@ -740,10 +740,12 @@ class RomGeniePanel:
                 nxt = str(self._step(choices, cur_val, delta))
                 repo_map = {
                     "Qwen3-4B-Instruct-2507": ("Qwen/Qwen3-4B-Instruct-2507", 7.6),
+                    "unsloth/Phi-4-mini-instruct": ("unsloth/Phi-4-mini-instruct", 7.6),
+                    "unsloth/Llama-3.2-3B-Instruct": ("unsloth/Llama-3.2-3B-Instruct", 6.4),
+                    "unsloth/Llama-3.2-1B-Instruct": ("unsloth/Llama-3.2-1B-Instruct", 2.5),
                     "Qwen2.5-Coder-7B-Instruct": ("Qwen/Qwen2.5-Coder-7B-Instruct", 14.5),
                     "unsloth/Qwen3-1.7B": ("unsloth/Qwen3-1.7B", 3.4),
                     "unsloth/Qwen3-0.6B": ("unsloth/Qwen3-0.6B", 1.2),
-                    "unsloth/Llama-3.2-3B-Instruct": ("unsloth/Llama-3.2-3B-Instruct", 6.4),
                     "unsloth/gemma-3-4b-it": ("unsloth/gemma-3-4b-it", 8.0),
                 }
                 hf_repo, est_gb = repo_map.get(nxt, (nxt if "/" in nxt else "", 4.0))
@@ -815,8 +817,10 @@ class RomGeniePanel:
             roles = (
                 "persona_actor",
                 "companion_lora",
+                "ambient_dialogue",
                 "event_scribe",
                 "continuity_auditor",
+                "lore_auditor",
                 "pacing_director",
                 "scenario_generator",
                 "intent_parser",

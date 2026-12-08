@@ -1606,16 +1606,18 @@ def unsloth_local_agent_interface() -> CheatAgentInterface:
 UNSLOTH_METHOD_PRESETS: tuple[str, ...] = ("sft_qlora", "sft_lora_bf16", "grpo", "dpo")
 UNSLOTH_QUANT_PRESETS: tuple[str, ...] = ("4bit-nf4", "bf16", "fp8")
 UNSLOTH_LORA_RANK_PRESETS: tuple[str, ...] = ("8", "16", "32", "64")
-UNSLOTH_SEQ_LEN_PRESETS: tuple[str, ...] = ("1024", "2048", "4096", "8192")
+UNSLOTH_SEQ_LEN_PRESETS: tuple[str, ...] = ("1024", "2048", "4096", "8192", "16384")
 UNSLOTH_LR_PRESETS: tuple[str, ...] = ("2e-4", "1e-4", "5e-5", "2e-5", "5e-6")
 UNSLOTH_EPOCH_PRESETS: tuple[str, ...] = ("1", "2", "3", "5")
 UNSLOTH_EXPORT_PRESETS: tuple[str, ...] = ("gguf_lora", "lora_safetensors", "merged_gguf_q4_k_m", "merged_16bit")
 UNSLOTH_BASE_MODEL_PRESETS: tuple[str, ...] = (
     "Qwen3-4B-Instruct-2507",
+    "unsloth/Phi-4-mini-instruct",
+    "unsloth/Llama-3.2-3B-Instruct",
+    "unsloth/Llama-3.2-1B-Instruct",
     "unsloth/Qwen3-1.7B",
     "unsloth/Qwen3-0.6B",
     "Qwen2.5-Coder-7B-Instruct",
-    "unsloth/Llama-3.2-3B-Instruct",
     "unsloth/gemma-3-4b-it",
 )
 
@@ -1726,6 +1728,37 @@ def builtin_unsloth_cheat_codes() -> tuple[CheatCode, ...]:
             export_format="gguf_lora",
         ),
         _recipe(
+            code="1985-3B00",
+            name="General Dialogue & Universal Plugin Actor (Llama 3.2 3B)",
+            group="Dialogue",
+            template_id="unsloth_llama32_3b_dialogue",
+            description="Broad plugin/engine compatibility (llama.cpp, Ollama, LM Studio) with fast, natural general dialogue.",
+            base_model="unsloth/Llama-3.2-3B-Instruct",
+            hf_repo="unsloth/Llama-3.2-3B-Instruct",
+            size_gb=6.4,
+            canon_role="persona_actor",
+            lora_r="32",
+            max_seq_len="2048",
+            think_tags="false",
+            export_format="gguf_lora",
+        ),
+        _recipe(
+            code="1985-1B00",
+            name="Fast Ambient NPC & Edge Dialogue (Llama 3.2 1B)",
+            group="Dialogue",
+            template_id="unsloth_llama32_1b_ambient",
+            description="Ultra-fast 1B general dialogue & ambient NPC adapter (<1 GB Q4 GGUF) for maximum runtime plugin compatibility.",
+            base_model="unsloth/Llama-3.2-1B-Instruct",
+            hf_repo="unsloth/Llama-3.2-1B-Instruct",
+            size_gb=2.5,
+            canon_role="ambient_dialogue",
+            lora_r="16",
+            max_seq_len="2048",
+            think_tags="false",
+            export_format="merged_gguf_q4_k_m",
+            plc=plc_local,
+        ),
+        _recipe(
             code="001E-5C01",
             name="World-Event Scribe (State Extractor)",
             group="Memory",
@@ -1743,17 +1776,33 @@ def builtin_unsloth_cheat_codes() -> tuple[CheatCode, ...]:
         ),
         _recipe(
             code="1337-A0D1",
-            name="Continuity & Canon Auditor",
+            name="Story Continuity & Canon Checker (Phi-4-mini 3.8B)",
             group="Memory",
             template_id="unsloth_continuity_auditor",
-            description="Audits scripts, quests, or runtime dialogue against a Canon Manifest knowledge graph for contradictions.",
-            base_model="Qwen3-4B-Instruct-2507",
-            hf_repo="Qwen/Qwen3-4B-Instruct-2507",
+            description="128K-context Phi-4-mini (3.8B) checker auditing scripts, timelines & dialogue against a Canon Manifest.",
+            base_model="unsloth/Phi-4-mini-instruct",
+            hf_repo="unsloth/Phi-4-mini-instruct",
             size_gb=7.6,
             canon_role="continuity_auditor",
             lora_r="32",
-            max_seq_len="4096",
+            max_seq_len="8192",
             think_tags="true",
+            gbnf_schema="continuity_report",
+            export_format="gguf_lora",
+        ),
+        _recipe(
+            code="C0DE-4380",
+            name="Quest & Lore Consistency Auditor (Phi-4-mini 3.8B)",
+            group="Memory",
+            template_id="unsloth_phi4_mini_lore_auditor",
+            description="Phi-4-mini (3.8B) long-context auditor validating quest logic, prerequisites, faction lore & character knowledge.",
+            base_model="unsloth/Phi-4-mini-instruct",
+            hf_repo="unsloth/Phi-4-mini-instruct",
+            size_gb=7.6,
+            canon_role="lore_auditor",
+            lora_r="32",
+            max_seq_len="8192",
+            think_tags="false",
             gbnf_schema="continuity_report",
             export_format="gguf_lora",
         ),

@@ -1523,15 +1523,25 @@ def test_unsloth_forge_cart_rom_genie_workshop_and_manifest_prompt(tmp_path) -> 
     cart = builtin_unsloth_forge()
     assert cart.application == "unsloth"
     assert cart.safety.preserve_warm_cluster is True
-    assert len(cart.cheat_codes) == 8
-    assert len(default_cheat_codes_for_application("unsloth")) == 8
+    assert len(cart.cheat_codes) == 11
+    assert len(default_cheat_codes_for_application("unsloth")) == 11
+
+    # Verify Phi-4-mini (3.8B) continuity/lore auditors & Llama 3.2 (1B/3B) dialogue recipes
+    cont = cart.cheat_by_code("1337-A0D1")
+    lore = cart.cheat_by_code("C0DE-4380")
+    llama3b = cart.cheat_by_code("1985-3B00")
+    llama1b = cart.cheat_by_code("1985-1B00")
+    assert cont is not None and cont.setting("base_model") == "unsloth/Phi-4-mini-instruct"
+    assert lore is not None and lore.setting("base_model") == "unsloth/Phi-4-mini-instruct"
+    assert llama3b is not None and llama3b.setting("base_model") == "unsloth/Llama-3.2-3B-Instruct"
+    assert llama1b is not None and llama1b.setting("base_model") == "unsloth/Llama-3.2-1B-Instruct"
 
     # Persist to TOML & reload losslessly
     lib.save(cart)
     reloaded = CartridgeLibrary(tmp_path).get(cart.cart_id)
     assert reloaded is not None
     assert reloaded.application == "unsloth"
-    assert len(reloaded.cheat_codes) == 8
+    assert len(reloaded.cheat_codes) == 11
 
     # ROM Genie Workshop renders dedicated Unsloth knobs & persists edits
     deck = ConsoleDeckState(library=lib)
